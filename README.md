@@ -104,7 +104,19 @@ This installs `Minimal X.app` into `/Applications` (or `~/Applications` if `/App
 Open `Minimal X.app` and sign in with your X username and password. Two-factor authentication (2FA) and security challenges work inside the window. Minimal mode and **Hide Composer** stay off on login, challenge, and settings pages.
 
 > [!NOTE]
-> Google sign-in and platform passkeys are not supported in embedded macOS web views. Use standard X username and password sign-in instead.
+> Google sign-in and platform passkeys are not supported in embedded macOS web views. Sign in with your X username and password, or import a session from your browser (below).
+
+#### Import a Session from Your Browser (Passkeys, Google)
+
+If you sign in to X with a passkey or Google, sign in in Chrome, Safari or Firefox and bring that session into Minimal X. On X's sign-in page, click **Import Session…** in the banner (or choose **Session ▸ Import Session from Browser…**, also in `•••`):
+
+1. In the browser, open x.com signed in, open the developer tools (`⌥⌘I`; in Safari first turn on **Settings ▸ Advanced ▸ Show features for web developers**) and choose **Network**.
+2. Reload the page, right-click the first `x.com` request and choose **Copy as cURL** (Firefox: **Copy Value ▸ Copy as cURL**).
+3. Paste it into Minimal X and click **Import**. If the clipboard already holds a session, it is filled in for you.
+
+A copied `Cookie:` header, a cookie-extension JSON export, a `cookies.txt`, or just the `auth_token` value (**Application** (Safari: **Storage**) **▸ Cookies ▸ x.com**) work too. `auth_token` is HttpOnly, so a script running in the page cannot read it: it has to come from the developer tools.
+
+Minimal X replaces its local X data with those cookies and loads Home; it tells you if X does not accept them. The session is shared with that browser: signing out there signs Minimal X out too (closing the tab does not).
 
 ### Columns and Toolbar
 
@@ -147,7 +159,7 @@ Menu-bar commands and keyboard shortcuts act on the column you last clicked.
 
 - **X layout looks broken:** X changes its web markup occasionally. Press `⇧⌘M` (or click the Left Panel button) to switch to Full X without reloading, or hold Option (`⌥`) while launching to start directly in Full X.
 - **Stuck on X's splash screen:** Minimal X automatically reloads a stalled page once, then shows a **Retry** banner if it stalls again.
-- **Stuck sign-in:** Choose **Session ▸ Clear Local Session…** and sign in again.
+- **Stuck sign-in:** Choose **Session ▸ Clear Local Session…** and sign in again, or import the session from a browser where you are signed in (**Session ▸ Import Session from Browser…**).
 - **Promoted posts:** Minimal X does not hide promoted posts in the timeline so scrolling stays smooth.
 - **Not affiliated with X:** Minimal X is an independent personal-use tool, not affiliated with or endorsed by X Corp.
 

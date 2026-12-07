@@ -133,6 +133,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             PhotoViewer.shared.clearCacheAndClose()
             self?.notificationManager.resetSession()
         }
+        controller.onSessionImported = { [weak self] source in
+            guard let self else { return }
+            let controllers = [self.mainWindowController].compactMap { $0 } + self.secondaryWindowControllers
+            for other in controllers where other !== source {
+                other.reloadColumnsAfterSessionImport()
+            }
+        }
         controller.onOpenChildEngine = { [weak self] childEngine, _, parent in
             self?.presentSecondaryWindow(
                 existingEngine: childEngine,

@@ -25,6 +25,7 @@ protocol ColumnHost: AnyObject {
     func columnRequestsAppearance(_ appearance: MinimalXAppearance)
     func columnRequestsToggleNotificationAlerts()
     func columnDidClearLocalSession(_ column: ColumnController)
+    func columnDidImportSession(_ column: ColumnController)
 }
 
 /// How a column's first page loads.
@@ -79,6 +80,12 @@ final class ColumnController: NSObject {
     private var nativeMenusObserver: NSObjectProtocol?
     private var contextMenuLinkURL: URL?
     private var contextMenuPhotoURL: URL?
+    /// The user closed the "Import Session" offer on the sign-in page; it stays away until the next import.
+    private var signInOfferDismissed = false
+    /// Set after a session import until Home reports whether X accepted it.
+    private var importCheckDeadline: Date?
+    /// The banner on screen: the engine's own, or the "Import Session" offer on X's sign-in pages.
+    private var shownBannerState: MinimalXBannerState = .none
 
     // Tabs: switching shows an already-live page, so it never reloads and each tab keeps its scroll
     // position and history. Home is this column's own page. Notifications and Search are the app's
@@ -443,14 +450,14 @@ final class ColumnController: NSObject {
     /// Brings the banner, loading hairline, pull ring, theme, switcher, and menus in line with the tab on screen.
     private func refreshVisibleChrome() {
         guard let engine else {
-            bannerView.apply(state: .none)
+            showBanner(.none)
             progressHairlineView.update(progress: 0.1, isLoading: true)
             pullIndicatorView.update(state: .idle, isRefreshing: false)
             syncPageSwitcher()
             host?.columnStateDidChange(self)
             return
         }
-        bannerView.apply(state: engine.bannerState)
+        applyBanner(for: engine)
         updateHairline(for: engine)
         pullIndicatorView.update(state: .idle, isRefreshing: engine.isPullRefreshing)
         syncToggleButtons()
@@ -754,6 +761,168 @@ final class ColumnController: NSObject {
         }
     }
 
+    // MARK: - Session Import
+
+    private func showBanner(_ state: MinimalXBannerState) {
+        shownBannerState = state
+        bannerView.apply(state: state)
+    }
+
+    private func wantsSignInOffer(_ engine: MinimalXWebEngine) -> Bool {
+        engine.bannerState == .none && !signInOfferDismissed && engine.isSignedOutOrSigningIn
+    }
+
+    /// Shows the engine's banner, or the "Import Session" offer on X's sign-in pages.
+    private func applyBanner(for engine: MinimalXWebEngine) {
+        showBanner(wantsSignInOffer(engine) ? .authHint : engine.bannerState)
+    }
+
+    /// On page state changes, only adds or removes the sign-in offer; other banners keep their own updates.
+    private func updateSignInOffer(for engine: MinimalXWebEngine) {
+        let wants = wantsSignInOffer(engine)
+        if wants, shownBannerState != .authHint {
+            showBanner(.authHint)
+        } else if !wants, shownBannerState == .authHint {
+            showBanner(engine.bannerState)
+        }
+    }
+
+    /// Asks for what the user copied from a browser signed in to X, and makes it this Mac's X session.
+    /// Text already on the clipboard is filled in when it holds a session.
+    @objc func requestImportSession(_ sender: Any?) {
+        let clipboard = NSPasteboard.general.string(forType: .string) ?? ""
+        var prefill = ""
+        if case .success = XSessionImport.parse(clipboard) {
+            prefill = clipboard
+        }
+        presentImportSheet(text: prefill, error: nil)
+    }
+
+    private func presentImportSheet(text: String, error: String?) {
+        guard let window = view.window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Import Session from Browser"
+        alert.informativeText = """
+        1. Sign in to x.com in Chrome, Safari or Firefox (passkeys work there).
+        2. Open the developer tools (⌥⌘I; in Safari first turn on Settings ▸ Advanced ▸ Show features for web developers) and choose Network.
+        3. Reload x.com, right-click the first x.com request and choose Copy as cURL (Firefox: Copy Value ▸ Copy as cURL).
+        4. Paste it below.
+
+        A Cookie header, or just the auth_token value from Application (Safari: Storage) ▸ Cookies ▸ x.com, works too.
+
+        The session stays shared with that browser: signing out there signs Minimal X out as well.
+        """
+        alert.addButton(withTitle: "Import")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Open x.com in Browser")
+
+        let width: CGFloat = 400
+        let scroll = NSTextView.scrollableTextView()
+        scroll.borderType = .bezelBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        guard let textView = scroll.documentView as? NSTextView else { return }
+        textView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        textView.isRichText = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.string = text
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        if let error {
+            let label = NSTextField(wrappingLabelWithString: error)
+            label.textColor = .systemRed
+            label.font = NSFont.systemFont(ofSize: 11)
+            label.preferredMaxLayoutWidth = width
+            stack.addArrangedSubview(label)
+        }
+        stack.addArrangedSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.widthAnchor.constraint(equalToConstant: width),
+            scroll.heightAnchor.constraint(equalToConstant: 110),
+        ])
+        stack.frame = NSRect(origin: .zero, size: stack.fittingSize)
+        alert.accessoryView = stack
+        alert.window.initialFirstResponder = textView
+
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            switch response {
+            case .alertFirstButtonReturn:
+                let pasted = textView.string
+                switch XSessionImport.parse(pasted) {
+                case .success(let cookies):
+                    self.importSession(cookies)
+                case .failure(let failure):
+                    // The sheet is still closing; show it again on the next turn.
+                    DispatchQueue.main.async {
+                        self.presentImportSheet(text: pasted, error: failure.message)
+                    }
+                }
+            case .alertThirdButtonReturn:
+                NSWorkspace.shared.open(XURLPolicy.homeURL)
+            default:
+                break
+            }
+        }
+    }
+
+    private func importSession(_ cookies: [XImportedCookie]) {
+        // Pages that loaded signed out are closed; they start again signed in when next chosen.
+        sharedPages.reset()
+        WarmColumnPage.shared.reset()
+        pendingTabPages.removeAll()
+        signInOfferDismissed = false
+        if activeTab != .home {
+            selectTab(.home)
+        }
+        guard let home = tabEngines[.home] else { return }
+        importCheckDeadline = Date().addingTimeInterval(30)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await home.importSession(cookies, resolvedDark: self.isResolvedDark)
+            self.host?.columnDidImportSession(self)
+        }
+    }
+
+    /// After an import, tells the user if Home comes back signed out (X did not accept the session).
+    private func checkImportedSessionIfNeeded(_ engine: MinimalXWebEngine) {
+        guard let deadline = importCheckDeadline, engine === tabEngines[.home],
+              let state = engine.lastPageState, !engine.isLoading else { return }
+        if Date() > deadline || state.hasLoggedInMarker {
+            importCheckDeadline = nil
+            return
+        }
+        guard engine.isSignedOutOrSigningIn, let window = view.window, window.attachedSheet == nil else { return }
+        importCheckDeadline = nil
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "X Did Not Accept This Session"
+        alert.informativeText = "The copied session may have expired, been signed out in the browser, or been copied incompletely. Copy it again from a browser where x.com is open and signed in."
+        alert.addButton(withTitle: "Try Again…")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            DispatchQueue.main.async { self?.presentImportSheet(text: "", error: nil) }
+        }
+    }
+
+    /// Another column imported a session: load Home again so this column is signed in too.
+    func reloadAfterSessionImport() {
+        // Shared tabs were closed by the importing column, which brings this column back to Home.
+        pendingTabPages.removeAll()
+        signInOfferDismissed = false
+        guard let home = tabEngines[.home] else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await home.loadHomeEnsuringThemeCookie(resolvedDark: self.isResolvedDark)
+        }
+    }
+
     /// Writes X's theme cookie for a user Appearance change and reloads every tab of this column.
     func applyAppearanceChange(resolvedDark: Bool) async {
         for tabEngine in allEngines {
@@ -825,7 +994,7 @@ final class ColumnController: NSObject {
                 self.errorPlaceholder.stringValue = "Minimal X could not start: \(error.localizedDescription)"
                 self.errorPlaceholder.isHidden = false
                 self.updateLoadingSpinner()
-                self.bannerView.apply(state: .resourceWarning(error.localizedDescription))
+                self.showBanner(.resourceWarning(error.localizedDescription))
             }
         }
     }
@@ -1009,7 +1178,7 @@ final class ColumnController: NSObject {
         }
         created.onBannerChange = { [weak self, weak created] state in
             guard let self, let created, self.isOnScreen(created) else { return }
-            self.bannerView.apply(state: state)
+            self.applyBanner(for: created)
         }
         created.onThemeColorChange = { [weak self, weak created] _ in
             guard let self, let created, self.isOnScreen(created) else { return }
@@ -1023,7 +1192,9 @@ final class ColumnController: NSObject {
             guard let self, let created else { return }
             // Hidden tabs still update the unread badge (it reads every tab's title).
             self.syncPageSwitcher()
+            self.checkImportedSessionIfNeeded(created)
             guard self.isOnScreen(created) else { return }
+            self.updateSignInOffer(for: created)
             self.syncToggleButtons()
             self.host?.columnStateDidChange(self)
             self.updateHairline(for: created)
@@ -1031,9 +1202,9 @@ final class ColumnController: NSObject {
         }
 
         if launchForcedFullX && tabEngines.count == 1 {
-            bannerView.apply(state: .resourceWarning("Option key held at launch — started in Full X mode."))
+            showBanner(.resourceWarning("Option key held at launch — started in Full X mode."))
         } else if isOnScreen(created) {
-            bannerView.apply(state: created.bannerState)
+            applyBanner(for: created)
         }
         if isOnScreen(created) {
             refreshVisibleChrome()
@@ -1367,8 +1538,15 @@ final class ColumnController: NSObject {
             self?.openCurrentPageInSafari(nil)
         }
         bannerView.onDismiss = { [weak self] in
-            self?.engine?.dismissBanner()
-            self?.bannerView.apply(state: .none)
+            guard let self else { return }
+            if self.shownBannerState == .authHint {
+                self.signInOfferDismissed = true
+            }
+            self.engine?.dismissBanner()
+            self.showBanner(.none)
+        }
+        bannerView.onImportSession = { [weak self] in
+            self?.requestImportSession(nil)
         }
     }
 
@@ -1427,6 +1605,10 @@ final class ColumnController: NSObject {
         menu.addItem(inspectorItem)
 
         menu.addItem(.separator())
+
+        let importItem = NSMenuItem(title: "Import Session from Browser…", action: #selector(requestImportSession(_:)), keyEquivalent: "")
+        importItem.target = self
+        menu.addItem(importItem)
 
         let clearItem = NSMenuItem(title: "Clear Local Session…", action: #selector(requestClearLocalSession(_:)), keyEquivalent: "")
         clearItem.target = self

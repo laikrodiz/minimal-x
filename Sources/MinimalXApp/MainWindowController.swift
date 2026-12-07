@@ -36,6 +36,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     var onMenuStateNeedsUpdate: (() -> Void)?
     var onUnreadStateDidChange: (() -> Void)?
     var onSessionCleared: (() -> Void)?
+    /// A column imported a browser session; other windows should load Home again.
+    var onSessionImported: ((MainWindowController) -> Void)?
     var onOpenChildEngine: ((MinimalXWebEngine, WKWindowFeatures, MainWindowController) -> Void)?
     var onOpenURLInNewWindow: ((URL, MainWindowController) -> Void)?
 
@@ -529,6 +531,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         onSessionCleared?()
     }
 
+    func columnDidImportSession(_ column: ColumnController) {
+        onSessionCleared?()
+        for other in columns where other !== column {
+            other.reloadAfterSessionImport()
+        }
+        onSessionImported?(self)
+    }
+
+    /// Loads Home again in every column after a session import elsewhere.
+    func reloadColumnsAfterSessionImport() {
+        for column in columns {
+            column.reloadAfterSessionImport()
+        }
+    }
+
     // MARK: - NSWindowDelegate
 
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
@@ -635,6 +652,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     @objc func zoomOut(_ sender: Any?) { activeColumn?.zoomOut() }
     @objc func resetZoom(_ sender: Any?) { activeColumn?.resetZoom() }
     @objc func requestClearLocalSession(_ sender: Any?) { activeColumn?.requestClearLocalSession(sender) }
+    @objc func requestImportSession(_ sender: Any?) { activeColumn?.requestImportSession(sender) }
     @objc func selectDarkAppearance(_ sender: Any?) { setAppearance(.dark) }
     @objc func selectLightAppearance(_ sender: Any?) { setAppearance(.light) }
     @objc func selectSystemAppearance(_ sender: Any?) { setAppearance(.system) }

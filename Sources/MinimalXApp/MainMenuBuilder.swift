@@ -223,6 +223,11 @@ final class MainMenuBuilder {
         // 5. Session Menu
         let sessionMenuItem = NSMenuItem()
         let sessionMenu = NSMenu(title: "Session")
+        sessionMenu.addItem(NSMenuItem(
+            title: "Import Session from Browser…",
+            action: #selector(MainWindowController.requestImportSession(_:)),
+            keyEquivalent: ""
+        ))
         let clearSession = NSMenuItem(
             title: "Clear Local Session…",
             action: #selector(MainWindowController.requestClearLocalSession(_:)),

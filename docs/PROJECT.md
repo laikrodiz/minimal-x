@@ -69,7 +69,7 @@ Expected value: lower visual noise and first-party Mac feel during daily reading
 - Platform: macOS arm64 (built on macOS 27.2.1 / Xcode 27.2 / Swift 6.4.2; deployment target macOS 14.0+).
 - Stable bundle identifier (`local.minimalx.app`) keys `WKWebsiteDataStore.default()` persistence under `~/Library/WebKit/local.minimalx.app/`.
 - Google OAuth often rejects embedded `WKWebView` sessions (`disallowed_useragent`); use standard X username/password sign-in.
-- Platform passkeys (WebAuthn) require Apple browser entitlements unavailable to unsandboxed third-party `WKWebView` apps.
+- Platform passkeys (WebAuthn) require Apple browser entitlements unavailable to unsandboxed third-party `WKWebView` apps. Passkey and Google users sign in in their browser and import the session (`XSessionImport`: pasted cURL / Cookie header / JSON / cookies.txt / bare `auth_token` → `.x.com` cookies, HttpOnly where X sets it).
 - Live X DOM markup and server-side theme sync can change; selectors live in bundled resources, fail open to Full X, and never run on auth, challenge, or settings routes.
 
 ## Success Criteria

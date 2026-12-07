@@ -574,6 +574,35 @@ struct WebKitIntegrationTests {
         #expect(harness.engine.lastPageState == nil)
     }
 
+    @Test("Importing a browser session replaces old data and stores auth_token HttpOnly on .x.com")
+    func importSessionReplacesCookies() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let stale = try #require(HTTPCookie(properties: [
+            .domain: ".x.com",
+            .path: "/",
+            .name: "auth_token",
+            .value: "stale",
+            .secure: "TRUE",
+            .expires: Date().addingTimeInterval(3600),
+        ]))
+        let store = harness.engine.websiteDataStore.httpCookieStore
+        await store.setCookie(stale)
+
+        let token = "0123456789abcdef0123456789abcdef01234567"
+        let cookies = try XSessionImport.parse("auth_token=\(token); ct0=fresh").get()
+        await harness.engine.importSession(cookies, resolvedDark: true, loadHomeAfter: false)
+
+        let after = await store.allCookies().filter { $0.domain.hasSuffix("x.com") }
+        let auth = after.filter { $0.name == "auth_token" }
+        #expect(auth.count == 1)
+        #expect(auth.first?.value == token)
+        #expect(auth.first?.isHTTPOnly == true)
+        #expect(after.first { $0.name == "ct0" }?.value == "fresh")
+    }
+
     @Test("Preserves dialogs even when nested inside a normally hidden container and re-hides container once closed")
     func nestedDialogInsideHiddenBannerStaysVisible() async throws {
         let harness = try await FixtureHarness()

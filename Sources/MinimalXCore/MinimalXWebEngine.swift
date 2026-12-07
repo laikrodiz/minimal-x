@@ -777,6 +777,36 @@ public final class MinimalXWebEngine: NSObject {
         }
     }
 
+    /// Replaces the local session with cookies copied from a signed-in browser, then loads `/home`.
+    /// Old website data is cleared first so a stale or different account cannot mix in.
+    public func importSession(_ cookies: [XImportedCookie], resolvedDark: Bool, loadHomeAfter: Bool = true) async {
+        await clearLocalSession(reloadAfterClear: false, reseedDarkCookie: false)
+        let store = websiteDataStore.httpCookieStore
+        for cookie in cookies {
+            if let httpCookie = XSessionImport.makeCookie(cookie) {
+                await store.setCookie(httpCookie)
+            }
+        }
+        if loadHomeAfter {
+            await loadHomeEnsuringThemeCookie(resolvedDark: resolvedDark)
+        }
+    }
+
+    /// Whether the page is X's signed-out start page or its sign-in flow (not a security challenge),
+    /// where importing a browser session is a useful offer.
+    public var isSignedOutOrSigningIn: Bool {
+        // Wait for the page to report, so a signed-in start does not flash the offer.
+        guard let state = lastPageState, !state.hasLoggedInMarker else { return false }
+        if let url = currentURL, url.host?.lowercased().hasSuffix("x.com") == true {
+            let path = url.path.lowercased()
+            if path.isEmpty || path == "/" || path.hasPrefix("/login") || path.hasPrefix("/i/flow/login")
+                || path.hasPrefix("/i/flow/signup") {
+                return true
+            }
+        }
+        return state.hasSignedOutMarker || (state.reason == .notLoggedIn && !state.authOrChallengeDetected)
+    }
+
     /// Evaluates the isolated-world bridge immediately and returns the latest structured page state.
     @discardableResult
     public func evaluateMinimalBridge(trigger: String = "native") async -> MinimalXPageState? {
