@@ -369,6 +369,62 @@ struct WebKitIntegrationTests {
         #expect(harness.engine.lastPageState?.reason == .disallowedRoute)
     }
 
+    @Test("Welcome leads to X’s full sign-in form with Google, Back and username visible")
+    func welcomeAndGoogleSignIn() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        let welcome = XURLPolicy.signInURL
+        #expect(welcome.absoluteString == "https://x.com/")
+        let landing = #"<a href="/i/jf/onboarding/web?mode=login">Sign in</a>"#
+        try await harness.loadFixture(html: landing, url: welcome.absoluteString)
+        #expect(harness.engine.sessionStatus == .signedOut)
+
+        let html = Self.strictCSPMeta + #"""
+        <form><div>
+          <div><div role="button" id="back">Back</div></div>
+          <div>
+            <div><svg></svg><p>Title</p></div>
+            <div><div>
+              <div id="methods"><button type="button">Phone</button><button type="button" id="google">Continue with Google</button><button type="button">Apple</button></div>
+              <div><p>or</p></div>
+              <label>Email or username<input name="username_or_email" autocomplete="username webauthn"></label>
+            </div></div>
+            <div><div><button type="submit">Continue</button><div><a href="/tos">Terms</a></div></div></div>
+          </div>
+        </div></form>
+        """#
+        try await harness.loadFixture(html: html, url: "https://x.com/i/jf/onboarding/web?mode=login")
+        let form = try await harness.evalDict("""
+        ({visible: ['#back', '#google', 'input', 'button[type=submit]', 'a'].every(
+          selector => document.querySelector(selector).getClientRects().length > 0)})
+        """)
+        #expect(form["visible"] as? Bool == true)
+        let google = try #require(URL(string: "https://accounts.google.com/o/oauth2/v2/auth"))
+        #expect(XURLPolicy.decidePopup(destinationURL: google) == .createPopupWindow)
+        #expect(XURLPolicy.decideNavigation(url: google, isMainFrame: true, isPopupWindow: true) == .allowInApp)
+        #expect(harness.engine.sessionStatus == .signedOut)
+    }
+
+    @Test("Sign-in needs current X account evidence and ignores unrelated authentication pages")
+    func signInSessionStatus() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        let engine = harness.engine
+        try await harness.loadFixture(html: "<main>Loading</main>", url: "https://x.com/")
+        #expect(engine.sessionStatus == .unknown)
+        let landing = #"<a href="/i/jf/onboarding/web?mode=login">Sign in</a>"#
+        try await harness.loadFixture(html: landing, url: "https://x.com/")
+        #expect(engine.sessionStatus == .signedOut)
+        try await harness.loadFixture(html: landing, url: "https://x.com/i/jf/onboarding/web?mode=login")
+        #expect(engine.sessionStatus == .signedOut)
+        try await harness.loadFixture(html: landing, url: "https://x.com/i/jf/onboarding/web?mode=signup")
+        #expect(engine.sessionStatus == .unknown)
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(includeChallengeIframe: true), url: "https://x.com/home")
+        #expect(engine.sessionStatus == .unknown)
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        #expect(engine.sessionStatus == .signedIn)
+    }
+
     @Test("Re-evaluates minimal mode on same-document pushState navigation without DOM mutations")
     func sameDocumentPushStateDisablesMinimalMode() async throws {
         let harness = try await FixtureHarness()
@@ -548,6 +604,34 @@ struct WebKitIntegrationTests {
         #expect(afterShow["bareTextarea"] as? String != "none")
     }
 
+    @Test("Log Out removes X data and keeps Google sign-in until Clear Local Session")
+    func logOutPreservesGoogleSignIn() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        let engine = harness.engine
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let store = engine.websiteDataStore.httpCookieStore
+        for (index, domain) in [".x.com", "x.com", ".twitter.com", ".google.com", "accounts.google.com",
+                                "google.com.example.org", "notgoogle.com"].enumerated() {
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .domain: domain, .path: "/", .name: "fixture_\(index)", .value: "test", .secure: "TRUE"
+            ]
+            if index != 1 { properties[.expires] = Date().addingTimeInterval(3600) }
+            let cookie = try #require(HTTPCookie(properties: properties))
+            await store.setCookie(cookie)
+        }
+        let initial = await store.allCookies()
+        #expect(initial.count == 7)
+        await engine.clearLocalSession(reloadAfterClear: false, preservingGoogleSignIn: true)
+        let remaining = await store.allCookies()
+        #expect(Set(remaining.map(\.name)) == ["fixture_3", "fixture_4"])
+        #expect(engine.lastPageState == nil)
+        #expect(engine.accountNavigation == XAccountNavigation())
+        await engine.clearLocalSession(reloadAfterClear: false)
+        let afterClear = await store.allCookies()
+        #expect(afterClear.isEmpty)
+    }
+
     @Test("Clears local storage in the website data store before completing clearLocalSession")
     func clearLocalSessionRemovesStoredData() async throws {
         let harness = try await FixtureHarness()
@@ -601,6 +685,77 @@ struct WebKitIntegrationTests {
         #expect(auth.first?.value == token)
         #expect(auth.first?.isHTTPOnly == true)
         #expect(after.first { $0.name == "ct0" }?.value == "fresh")
+    }
+
+    @Test("A sign-in or challenge inside the banner stays usable without exposing the navigation")
+    func accountRailProtectsSignIn() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        for control in [#"<button data-testid="loginButton">Sign in</button>"#,
+                        #"<iframe src="https://challenges.cloudflare.com/example"></iframe>"#,
+                        #"<form><input type="password"><button>Confirm</button></form>"#] {
+            let html = """
+            <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+            <header role="banner"><nav><a href="/home">Home</a></nav><div>\(control)</div></header>
+            <main role="main"><div data-testid="primaryColumn"></div></main></body></html>
+            """
+            try await harness.loadFixture(html: html, url: "https://x.com/home")
+            let result = try await harness.evalDict("""
+            ({nav: document.querySelector("nav").offsetWidth,
+              usable: document.querySelector("button,iframe,input").offsetWidth > 0})
+            """)
+            #expect(result["nav"] as? Int == 0)
+            #expect(result["usable"] as? Bool == true)
+        }
+    }
+
+    @Test("The account rail stays hidden through overlays, nested dialogs and page replacements")
+    func accountRailNeverFlashes() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/home")
+        let visibility = """
+        (() => {
+          const nav = document.querySelector("header nav");
+          const dialog = document.querySelector('[role="dialog"]');
+          return {hidden: nav.getClientRects().length === 0, dialogVisible: !!dialog?.offsetWidth};
+        })()
+        """
+        _ = try await harness.evalDict("""
+        (() => {
+          history.pushState({}, "", "/compose/post");
+          document.querySelector("main").remove();
+          return {};
+        })()
+        """)
+        _ = await harness.engine.evaluateMinimalBridge(trigger: "overlay-without-feed")
+        let overlay = try await harness.evalDict(visibility)
+        #expect(overlay["hidden"] as? Bool == true)
+        _ = try await harness.evalDict("""
+        (() => {
+          history.pushState({}, "", "/home");
+          document.querySelector("header").insertAdjacentHTML("beforeend", '<div role="dialog">Account dialog</div>');
+          return {};
+        })()
+        """)
+        _ = await harness.engine.evaluateMinimalBridge(trigger: "nested-dialog")
+        let nested = try await harness.evalDict(visibility)
+        #expect(nested["hidden"] as? Bool == true)
+        #expect(nested["dialogVisible"] as? Bool == true)
+        let replaced = try await harness.evalDict("""
+        (() => {
+          document.querySelector('[role="dialog"]').remove();
+          return {hidden: document.querySelector('header nav').getClientRects().length === 0};
+        })()
+        """)
+        #expect(replaced["hidden"] as? Bool == true)
+        try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: "https://x.com/compose/post")
+        let cold = try await harness.evalDict(visibility)
+        #expect(cold["hidden"] as? Bool == true)
+        harness.engine.setMinimalModeEnabled(false)
+        try await harness.waitUntil(timeoutSeconds: 2) {
+            (try? await harness.evalDict(visibility))?["hidden"] as? Bool == false
+        }
     }
 
     @Test("Preserves dialogs even when nested inside a normally hidden container and re-hides container once closed")
@@ -1229,12 +1384,19 @@ struct WebKitIntegrationTests {
         #expect(homeProbe["domReadyBannerDisplay"] as? String == "none")
         #expect(homeProbe["domReadySidebarDisplay"] as? String == "none")
 
-        // 2. Disallowed routes (login, root, settings) are NEVER provisionally marked at document-start.
+        // 2. Login and root keep their own headers. Settings keeps its own layout
+        // but the account menu still replaces X's navigation from the first paint.
         for disallowed in ["https://x.com/i/flow/login", "https://x.com/", "https://x.com/settings/account"] {
             try await harness.loadFixture(html: Self.loggedInHomeHTML(), url: disallowed)
             let probe = try await harness.evalDict("globalThis.__minimalXPrePaintProbe")
             #expect(probe["atStartXmin"] as? String == "", "Expected no early data-xmin on \(disallowed)")
-            #expect(probe["domReadyBannerDisplay"] as? String != "none", "Expected visible banner on \(disallowed)")
+            if disallowed.contains("/settings/") {
+                #expect(probe["firstBannerDisplay"] as? String == "none")
+                #expect(probe["domReadyBannerDisplay"] as? String == "none")
+                #expect(probe["domReadySidebarDisplay"] as? String != "none")
+            } else {
+                #expect(probe["domReadyBannerDisplay"] as? String != "none", "Expected visible banner on \(disallowed)")
+            }
         }
 
         // 3. Full X mode (minimal disabled) NEVER sets data-xmin at document-start on /home.
@@ -2024,6 +2186,153 @@ struct WebKitIntegrationTests {
     @Test("Search switches to X's /explore search page through X's own router without reloading the document")
     func searchUsesInAppRouter() async throws {
         try await assertInAppRoute(path: "/explore", testID: "AppTabBar_Explore_Link") { await $0.openSearch() }
+    }
+
+    @Test("Account menu uses the signed-in profile and hidden X links, never post avatars")
+    func accountMenuNavigation() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        let html = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+        <header role="banner">
+          <button data-testid="SideNav_AccountSwitcher_Button">
+            <img src="https://pbs.twimg.com/profile_images/123/first_normal.jpg">
+          </button>
+          <nav>
+            <a data-testid="AppTabBar_Profile_Link" href="/reader_1">Profile</a>
+            <a href="/i/chat">Messages</a><a href="/i/calls">Calls</a>
+            <a href="/reader_1/lists">Lists</a><a href="https://example.org/i/jobs">External</a>
+            <a href="/compose/post">Post</a>
+          </nav>
+        </header>
+        <main role="main"><div data-testid="primaryColumn"><article data-testid="tweet">
+          <img src="https://pbs.twimg.com/profile_images/999/post.jpg">
+          <a data-testid="AppTabBar_Profile_Link" href="/other">Author</a>
+        </article></div></main></body></html>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        let engine = harness.engine
+        let account = engine.accountNavigation
+        #expect(account.avatar?.lastPathComponent == "first_normal.jpg")
+        #expect(account.profile?.path == "/reader_1")
+        #expect(account.messages.path == "/i/chat")
+        #expect(account.calls?.path == "/i/calls")
+        #expect(account.lists.path == "/reader_1/lists")
+        #expect(account.extras.isEmpty)
+        let state = try await harness.evalDict("""
+        (() => {
+          const header = document.querySelector("header");
+          header.querySelector('img').src = "https://pbs.twimg.com/profile_images/456/second.jpg";
+          header.querySelector("a").href = "/reader_2";
+          return {hidden: getComputedStyle(header).display === "none"};
+        })()
+        """)
+        #expect(state["hidden"] as? Bool == true)
+        try await harness.waitUntil(timeoutSeconds: 2) { engine.accountNavigation.profile?.path == "/reader_2" }
+        #expect(engine.accountNavigation.avatar?.lastPathComponent == "second.jpg")
+        _ = try await harness.evalDict("""
+        (() => {
+          document.querySelector("header img").src = "https://pbs.twimg.com.example.org/profile_images/1/bad.jpg";
+          document.querySelector("header a").href = "https://example.org/reader_3";
+          return {};
+        })()
+        """)
+        try await harness.waitUntil(timeoutSeconds: 2) { engine.accountNavigation.avatar == nil }
+        #expect(engine.accountNavigation.profile == nil)
+        try await harness.loadFixture(html: html, url: "https://x.com/i/flow/login")
+        #expect(engine.accountNavigation == XAccountNavigation())
+    }
+
+    @Test("Account switches accept either update order without pairing a profile with the previous photo")
+    func accountPhotoSwitchOrder() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        let html = """
+        <meta http-equiv="Content-Security-Policy" content="img-src 'none'">
+        <header role="banner">
+          <button data-testid="SideNav_AccountSwitcher_Button">
+            <span id="owner" data-testid="UserAvatar-Container-first">
+              <img src="https://pbs.twimg.com/profile_images/123/first.jpg">
+            </span>
+          </button>
+          <a data-testid="AppTabBar_Profile_Link" href="/first">Profile</a>
+        </header>
+        <main role="main"><div data-testid="primaryColumn"></div></main>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        let engine = harness.engine
+        #expect(engine.accountNavigation.avatar?.lastPathComponent == "first.jpg")
+        func change(_ script: String) async throws {
+            _ = try await harness.evalDict("""
+            (() => {
+              const profile = document.querySelector("header a");
+              const owner = document.getElementById("owner");
+              const photo = owner.querySelector("img");
+              \(script)
+              return {};
+            })()
+            """)
+            _ = await engine.evaluateMinimalBridge(trigger: "account-switch")
+        }
+        try await change("profile.href = '/second'")
+        try await harness.waitUntil(timeoutSeconds: 2) { engine.accountNavigation.profile?.path == "/second" }
+        #expect(engine.accountNavigation.avatar == nil)
+        try await change("owner.dataset.testid = 'UserAvatar-Container-second'")
+        #expect(engine.accountNavigation.avatar == nil)
+        try await change("photo.src = 'https://pbs.twimg.com/profile_images/456/second.jpg'")
+        try await harness.waitUntil(timeoutSeconds: 2) { engine.accountNavigation.avatar?.lastPathComponent == "second.jpg" }
+        try await change("photo.src = 'https://pbs.twimg.com/profile_images/789/third.jpg'")
+        #expect(engine.accountNavigation.avatar?.lastPathComponent == "second.jpg")
+        try await change("owner.dataset.testid = 'UserAvatar-Container-third'")
+        #expect(engine.accountNavigation.avatar == nil)
+        try await change("profile.href = '/third'")
+        try await harness.waitUntil(timeoutSeconds: 2) { engine.accountNavigation.profile?.path == "/third" }
+        #expect(engine.accountNavigation.avatar?.lastPathComponent == "third.jpg")
+    }
+
+    @Test("The account image can arrive as a background before X mounts an image tag")
+    func accountBackgroundAvatar() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        let html = """
+        <meta http-equiv="Content-Security-Policy" content="img-src 'none'">
+        <header role="banner">
+          <div data-testid="SideNav_AccountSwitcher_Button">
+            <div data-testid="UserAvatar-Container-sample">
+              <div id="photo" style="background-image:url('https://pbs.twimg.com/profile_images/123/first.jpg')"></div>
+            </div>
+          </div>
+        </header>
+        <main role="main"><div data-testid="primaryColumn"></div></main>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        #expect(harness.engine.accountNavigation.avatar?.lastPathComponent == "first.jpg")
+        _ = try await harness.evalDict("""
+        (() => {
+          document.getElementById("photo").style.backgroundImage = 'url("https://pbs.twimg.com/profile_images/456/next.jpg")';
+          return {};
+        })()
+        """)
+        try await harness.waitUntil(timeoutSeconds: 2) {
+            harness.engine.accountNavigation.avatar?.lastPathComponent == "next.jpg"
+        }
+        _ = try await harness.evalDict("""
+        (() => { document.querySelector("header").replaceChildren(); return {}; })()
+        """)
+        try await harness.waitUntil(timeoutSeconds: 2) { harness.engine.accountNavigation == XAccountNavigation() }
+        #expect(harness.engine.hasAccountReport)
+        try await harness.loadFixture(html: "<main></main>", url: "https://x.com/home")
+        #expect(!harness.engine.hasAccountReport)
+    }
+
+    @Test("Account menu uses X's own router for bookmarks and compose")
+    func accountMenuRouter() async throws {
+        try await assertInAppRoute(path: "/i/bookmarks", testID: "AppTabBar_Bookmarks_Link") {
+            await $0.openAccountPage($0.accountNavigation.bookmarks)
+        }
+        try await assertInAppRoute(path: "/compose/post", testID: "SideNav_NewTweet_Button") {
+            await $0.openAccountPage($0.accountNavigation.compose)
+        }
     }
 
     private func assertInAppRoute(

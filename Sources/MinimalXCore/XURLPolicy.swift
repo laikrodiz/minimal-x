@@ -47,6 +47,8 @@ public enum XPopupDecision: Sendable, Equatable {
 
 /// Pure, deterministic origin, route, and popup navigation policy for Minimal X.
 public enum XURLPolicy {
+    /// Enter through X’s welcome page so the form has a real Back destination.
+    public static let signInURL = URL(string: "https://x.com/")!
     public static let homeURL = URL(string: "https://x.com/home")!
     public static let notificationsURL = URL(string: "https://x.com/notifications")!
     /// X's Grok page (a new chat).

@@ -1,8 +1,19 @@
 # Minimal X
 
-A calm, native macOS reader for X (`x.com`) without browser clutter.
+Read your **For You** and **Following** feeds in a native macOS window. Minimal X runs X’s own website in WebKit. It hides the sidebars and keeps your feed, media, and conversations in view.
 
-Minimal X wraps the real X web app in a clean, dark-first window. It hides sidebars, trends, and upsells while keeping your "For You" and "Following" feeds, infinite scroll, and media playback intact.
+**[Download Minimal X 1.7.0](https://github.com/laikrodiz/minimal-x/releases/download/v1.7.0/Minimal-X-1.7.0-macOS-arm64.zip)** · Apple Silicon · macOS 14 or later · [Installation](#install) · [SHA-256 checksum](https://github.com/laikrodiz/minimal-x/releases/download/v1.7.0/Minimal-X-1.7.0-macOS-arm64.zip.sha256)
+
+## What's New in 1.7.0
+
+- **Account menu.** Click your avatar to open your profile, write a post, check messages, or find bookmarks. The menu replaces X’s left sidebar in Minimal Feed Mode.
+- **A steadier feed.** The sidebar stays hidden while X loads pages and opens dialogs. Your avatar stays visible during a reload.
+- **Sign in from the main window.** Start on X’s welcome page and select **Sign in** for the full form. After sign-in, your columns and tabs reopen.
+- **Browser session import.** If Google or a passkey does not work in the app, you can [import your existing X session](#import-a-browser-session). Thanks to [@faeton](https://github.com/laikrodiz/minimal-x/pull/2) for this feature.
+- **Log Out…** at the bottom of the avatar menu signs you out of X in every Minimal X window. Google may still remember your account.
+
+<details>
+<summary>Earlier releases</summary>
 
 ## What's New in 1.6.3
 
@@ -51,6 +62,8 @@ Minimal X wraps the real X web app in a clean, dark-first window. It hides sideb
 - **Faster new columns:** A hidden, already-loaded page is kept ready, so a new column appears without X starting up again.
 - **Grok's "Edit image" button** opens Grok in your browser once and never opens a column.
 
+</details>
+
 ## Features
 
 - **Distraction-free reading:** Hides the left sidebar, trends, recommendations, Direct Messages drawer, Grok drawer, and Grok/Premium/Verified prompts. You can also hide the home composer independently while keeping reply boxes on threads.
@@ -59,7 +72,7 @@ Minimal X wraps the real X web app in a clean, dark-first window. It hides sideb
 - **Dark-first appearance:** Starts dark, syncs X's own theme with your **Dark**, **Light**, or **Use System Setting** choice, and keeps toolbar icons legible on any X theme.
 - **Deliberate trackpad pull-to-refresh and Smart Home:** Pull down on a trackpad with haptic feedback to refresh without accidental triggers. Clicking **Home** (or pressing `⇧⌘H`) scrolls smoothly to the top, refreshes when already at the top, or returns to Home from a post.
 - **Session restore:** Reopens your windows, columns, tabs, and settings on the next launch.
-- **Instant Full X fallback:** Switch between Minimal mode and Full X at any time with `⇧⌘M` (or the Left Panel button), or hold Option (`⌥`) while launching to start directly in Full X.
+- **Instant Full X fallback:** Switch between Minimal mode and Full X at any time with `⇧⌘M` or **View ▸ Minimal Feed Mode**, or hold Option (`⌥`) while launching to start directly in Full X.
 
 ## Install
 
@@ -94,21 +107,26 @@ This installs `Minimal X.app` into `/Applications` (or `~/Applications` if `/App
 
 ### Update or Uninstall
 
-- **Update:** Replace `Minimal X.app` with a newer release, or run `git pull && ./scripts/install.sh` from a source checkout. If Minimal X is running, quit (`⌘Q`) and reopen it. Your sign-in and settings stay intact.
+- **Update:** Quit Minimal X (`⌘Q`). Replace `Minimal X.app` with the new release, or run `git pull && ./scripts/install.sh` from a source checkout. The first launch with the avatar menu starts in Minimal Feed Mode. Use **View ▸ Minimal Feed Mode** to change it.
 - **Uninstall:** Use **Session ▸ Clear Local Session…** first if you want to remove local X data, then delete `Minimal X.app`.
 
 ## Using Minimal X
 
 ### First Launch and Sign-In
 
-Open `Minimal X.app` and sign in with your X username and password. Two-factor authentication (2FA) and security challenges work inside the window. Minimal mode and **Hide Composer** stay off on login, challenge, and settings pages.
+If you are signed out, Minimal X opens X’s welcome page in the main window. Select **Sign in** to see all available methods, including **Continue with Google**. X and your sign-in provider handle credentials and security checks.
+
+If your session expires, one window shows the welcome page. After sign-in, Minimal X reopens your columns and tabs. Scroll positions and unsent drafts may be lost.
 
 > [!NOTE]
-> Google sign-in and platform passkeys are not supported in embedded macOS web views. Sign in with your X username and password, or import a session from your browser (below).
+> If Google shows an empty email field, enter your email on Google’s page. Google controls which accounts appear and can block sign-in in embedded browsers. You can also use your X username and password or import a browser session.
 
-#### Import a Session from Your Browser (Passkeys, Google)
+#### Import a Browser Session
 
-If you sign in to X with a passkey or Google, sign in in Chrome, Safari or Firefox and bring that session into Minimal X. On X's sign-in page, click **Import Session…** in the banner (or choose **Session ▸ Import Session from Browser…**, also in `•••`):
+> [!WARNING]
+> A copied session can give someone access to your X account. Keep it private. Paste it only into Minimal X and replace the clipboard contents afterward. Import removes existing website data in Minimal X, including saved Google sign-ins.
+
+To import an existing session, sign in to X in Chrome, Safari, or Firefox. In Minimal X, choose **Session ▸ Import Session from Browser…**.
 
 1. In the browser, open x.com signed in, open the developer tools (`⌥⌘I`; in Safari first turn on **Settings ▸ Advanced ▸ Show features for web developers**) and choose **Network**.
 2. Reload the page, right-click the first `x.com` request and choose **Copy as cURL** (Firefox: **Copy Value ▸ Copy as cURL**).
@@ -116,15 +134,17 @@ If you sign in to X with a passkey or Google, sign in in Chrome, Safari or Firef
 
 A copied `Cookie:` header, a cookie-extension JSON export, a `cookies.txt`, or just the `auth_token` value (**Application** (Safari: **Storage**) **▸ Cookies ▸ x.com**) work too. `auth_token` is HttpOnly, so a script running in the page cannot read it: it has to come from the developer tools.
 
-Minimal X replaces its local X data with those cookies and loads Home; it tells you if X does not accept them. The session is shared with that browser: signing out there signs Minimal X out too (closing the tab does not).
+Minimal X loads Home and warns you if X rejects the session. Signing out of X in that browser can end the imported session too.
 
 ### Columns and Toolbar
 
 Each column has a compact toolbar:
 
-- **Left:** **Close Column** (`×`, shown when 2+ columns are open) and **Left Panel** (toggles Minimal mode and Full X).
+- **Left:** **Close Column** (`×`, shown when 2+ columns are open) and your account avatar. Click the avatar for **My profile**, **New post**, **Messages**, **Bookmarks**, **Lists**, **Communities**, **Calls**, **Drafts**, **More on X**, **X settings**, and **Log Out…**. Log Out asks for confirmation, then signs you out of X in all Minimal X windows. Google may stay signed in. Calls requires a Calls link from X.
 - **Center:** **Home**, **Grok**, **Alerts** (with unread badge), and **Search** live tabs.
 - **Right:** **New Column** (`⌘T`, or Option-click to add on the left) and `•••` (**More**), which holds **Paste Link in New Panel** (or **This Panel** at 5 columns), **Open Current Page in Safari**, **Share…**, **Hide Composer**, **Notification Alerts**, **Appearance**, **Enable Web Inspector**, and **Clear Local Session…**.
+
+The account menu opens pages in the selected column’s Home tab. A profile icon appears if the photo is unavailable. If you change your profile photo, reload to refresh the toolbar. On the first launch with this menu, the left panel stays hidden. Later launches remember your **View ▸ Minimal Feed Mode** setting.
 
 Each post's header has an **Open in New Panel** button (left of X's Grok and **⋯** buttons) that opens the post as a new column on the right.
 
@@ -151,15 +171,15 @@ Menu-bar commands and keyboard shortcuts act on the column you last clicked.
 
 ## Privacy
 
-- **Direct to X only:** Minimal X talks only to X and fetches post photos without cookies.
+- **Connections.** X and its sign-in providers load in WebKit. Minimal X fetches avatars and Quick Look photos without sending session cookies.
 - **No API keys, scraping, or telemetry:** The real X web app runs inside macOS WebKit. Minimal X sends no analytics or usage data anywhere.
-- **Local data only:** Sign-in cookies, cache, and settings stay on your Mac. Choose **Session ▸ Clear Local Session…** (or `•••` ▸ **Clear Local Session…**) to wipe local X website data and return to sign-in without signing out other devices.
+- **Local data only:** Sign-in cookies, cache, and settings stay on your Mac. Choose **Session ▸ Clear Local Session…** (or `•••` ▸ **Clear Local Session…**) to remove all website data in Minimal X, including saved Google sign-ins. This leaves other devices signed in.
 
 ## Troubleshooting
 
-- **X layout looks broken:** X changes its web markup occasionally. Press `⇧⌘M` (or click the Left Panel button) to switch to Full X without reloading, or hold Option (`⌥`) while launching to start directly in Full X.
+- **X layout looks broken:** X changes its web markup occasionally. Press `⇧⌘M` or choose **View ▸ Minimal Feed Mode** to switch to Full X without reloading, or hold Option (`⌥`) while launching to start directly in Full X.
 - **Stuck on X's splash screen:** Minimal X automatically reloads a stalled page once, then shows a **Retry** banner if it stalls again.
-- **Stuck sign-in:** Choose **Session ▸ Clear Local Session…** and sign in again, or import the session from a browser where you are signed in (**Session ▸ Import Session from Browser…**).
+- **Stuck sign-in.** Try your X username and password or [import a browser session](#import-a-browser-session). To start over, choose **Session ▸ Clear Local Session…**. This also removes remembered Google accounts from the app.
 - **Promoted posts:** Minimal X does not hide promoted posts in the timeline so scrolling stays smooth.
 - **Not affiliated with X:** Minimal X is an independent personal-use tool, not affiliated with or endorsed by X Corp.
 

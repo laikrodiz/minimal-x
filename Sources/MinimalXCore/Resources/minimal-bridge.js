@@ -197,6 +197,9 @@
   // Login/signup controls mean "signed out" only when no account UI is present: logged-in pages can
   // embed login-styled controls, and treating those as sign-out would reset the user's saved settings.
   function hasSignedOutMarker() {
+    if (location.pathname === "/" && document.querySelector(
+      'a[href^="/i/jf/onboarding/web?mode=login"], #landing-identifier'
+    )) return !hasAccountMarker();
     return (
       document.querySelector(
         '[data-testid="loginButton"], [data-testid="signupButton"], [data-testid="login"]'
@@ -351,6 +354,31 @@
     return { hidden: true, includesPostButton: hasPost, stopReason, depth: steps };
   }
 
+  // The account menu replaces X's navigation even when an overlay temporarily
+  // unmounts the timeline. Keep this independent of the feed layout gate.
+  const rail = 'html[data-xmin-rail="hidden"] header[role="banner"]';
+  // X may place authentication controls directly inside the banner. Keep those
+  // branches (and their ancestors) intact without exposing adjacent navigation.
+  const protectedUI = `:is(${DIALOG_SELECTOR}, form, iframe, input, a[href*="/i/flow/login"],
+    [data-testid="loginButton"], [data-testid="signupButton"], [data-testid="login"])`;
+  const railCSS = `
+    ${rail}:not(:has(${protectedUI})) { display: none !important }
+    ${rail}:has(${protectedUI}) { display: contents !important }
+    ${rail} :not(${protectedUI}, ${protectedUI} *, :has(${protectedUI})) {
+      display: none !important;
+    }
+  `;
+
+  function syncRail(root, route) {
+    if (!root) return;
+    if (state.minimalEnabled && route !== "disallowed" && route !== "auth" && route !== "root") {
+      ensureAdoptedStyleSheet();
+      if (root.dataset.xminRail !== "hidden") root.dataset.xminRail = "hidden";
+    } else if ("xminRail" in root.dataset) {
+      delete root.dataset.xminRail;
+    }
+  }
+
   function ensureAdoptedStyleSheet() {
     if (state.adoptedStyleSheetApplied || !state.layoutCSS) {
       return state.adoptedStyleSheetApplied;
@@ -358,7 +386,7 @@
     try {
       if (typeof CSSStyleSheet === "function" && "adoptedStyleSheets" in document) {
         const sheet = new CSSStyleSheet();
-        sheet.replaceSync(state.layoutCSS);
+        sheet.replaceSync(state.layoutCSS + railCSS);
         document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
         state.adoptedSheetInstance = sheet;
         state.adoptedStyleSheetApplied = true;
@@ -388,6 +416,7 @@
       return;
     }
     const routeKind = classifyLocation();
+    syncRail(root, routeKind);
     if (!isMinimalRouteKind(routeKind)) {
       return;
     }
@@ -426,10 +455,85 @@
     }
   }
 
+  // Read only the account controls in X's banner. A post or profile in the feed
+  // must never supply the signed-in user's picture or profile link.
+  let observedBanner = null;
+  let lastAccountReport = "";
+  let mountedAccount = null;
+  const accountObserver = new MutationObserver(changes => {
+    if (changes.some(m => m.attributeName !== "style" ||
+        m.target.closest('[data-testid="SideNav_AccountSwitcher_Button"], [data-testid="AppTabBar_Profile_Link"]'))) {
+      reportAccount();
+    }
+  });
+  function accountPhoto(control) {
+    if (!control) return "";
+    const image = control.querySelector('img[src^="https://pbs.twimg.com/profile_images/"], img[src^="https://pbs.twimg.com/sticky/default_profile_images/"]');
+    if (image) return image.src;
+    // X also paints the account image as a background. Read only inline styles
+    // inside the account control, without forcing a layout or inspecting posts.
+    for (const node of [control, ...control.querySelectorAll('[style*="background-image"]')]) {
+      const source = node.style.backgroundImage.match(/^url\(["']?(https:\/\/pbs\.twimg\.com\/(?:profile_images|sticky\/default_profile_images)\/[^"')]+)["']?\)$/);
+      if (source) return source[1];
+    }
+    return "";
+  }
+  function reportAccount() {
+    const route = classifyLocation();
+    const banner = route !== "auth" && route !== "disallowed" && route !== "root"
+      ? document.querySelector('header[role="banner"]') : null;
+    if (banner !== observedBanner) {
+      accountObserver.disconnect();
+      observedBanner = banner;
+      if (banner) accountObserver.observe(banner, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ["href", "src", "style", "data-testid"]
+      });
+    }
+    const account = banner?.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+    const profile = banner?.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
+    // An empty document while loading is different from a mounted account disappearing.
+    if (!account && !profile && !lastAccountReport) return;
+    const paths = [];
+    let handle = "";
+    if (account || profile) {
+      for (const link of banner.querySelectorAll("a[href]")) {
+        const url = sameSiteURL(link.getAttribute("href"));
+        if (!url || url.origin !== location.origin) continue;
+        if (link === profile) handle = url.pathname.slice(1);
+        paths.push(url.pathname);
+      }
+    }
+    const owner = account?.querySelector('[data-testid^="UserAvatar-Container-"]');
+    const ownerName = owner?.dataset.testid.slice("UserAvatar-Container-".length) || "";
+    if (!handle) handle = ownerName;
+    let avatar = accountPhoto(owner || account) || accountPhoto(profile);
+    // X updates the profile link, avatar owner and image in separate mutations.
+    // Bind the first complete pair to this control. A later image can arrive
+    // before the next handle, so it must not overwrite that original pair.
+    const control = account || profile;
+    const name = handle.toLowerCase();
+    if (control !== mountedAccount?.control) mountedAccount = null;
+    if ((ownerName && name !== ownerName.toLowerCase()) ||
+        (mountedAccount && name !== mountedAccount.name && avatar === mountedAccount.avatar)) {
+      avatar = "";
+    } else if (profile && avatar && mountedAccount?.name === name) {
+      // The next photo alone cannot identify a new account. Wait for its link.
+      avatar = mountedAccount.avatar;
+    } else if (avatar && name) {
+      mountedAccount = {control, name, avatar};
+    }
+    const report = {kind: "accountNavigation", handle, avatar, paths};
+    const key = JSON.stringify(report);
+    if (key === lastAccountReport) return;
+    lastAccountReport = key;
+    try { window.webkit.messageHandlers.minimalX.postMessage(report); } catch (_) {}
+  }
+
   function evaluate(trigger, forceReport) {
     state.evaluationCount += 1;
     reportTextFocus();
     reportGrokIcon();
+    if (!observedBanner?.isConnected || trigger !== "mutation") reportAccount();
     scheduleOpenPanelButtons();
 
     const root = document.documentElement;
@@ -440,6 +544,7 @@
     const loggedIn = !signedOut && hasLoggedInMarker();
     const authOrChallenge = hasChallengeOrPasswordDOM(activeDialogs);
     const routeKind = classifyLocation();
+    syncRail(root, routeKind);
     const isDetailed = DETAILED_TRIGGERS.has(trigger);
     const now = performance.now();
 
@@ -757,6 +862,11 @@
       }
 
       if (hasAddedNodes) scheduleOpenPanelButtons();
+
+      // The first X navigation can mount in the same document as sign-in.
+      if (hasAddedNodes && state.minimalEnabled && !document.documentElement.dataset.xminRail) {
+        syncRail(document.documentElement, classifyLocation());
+      }
 
       // Drop minimal hiding synchronously before paint if login/password/challenge appears.
       const root = document.documentElement;
@@ -1484,7 +1594,8 @@
         } catch (_err) {
           continue;
         }
-        if (href.origin === window.location.origin && normalizedPath(href.pathname) === target) {
+        if (href.origin === window.location.origin && normalizedPath(href.pathname) === target &&
+            (!link.target || link.target === "_self")) {
           link.click();
           return true;
         }

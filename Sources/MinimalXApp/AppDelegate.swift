@@ -10,6 +10,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowController: MainWindowController?
     private var secondaryWindowControllers: [MainWindowController] = []
     private var keyWindowObserver: NSObjectProtocol?
+    private var sessionStatus: MinimalXWebEngine.SessionStatus = .unknown
+    private var signInView: SignInView?
+    private var readerWindows: [MainWindowController] {
+        [mainWindowController].compactMap { $0 } + secondaryWindowControllers
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         // Apply saved appearance (default: Dark) before creating any windows to prevent a light flash.
@@ -61,6 +67,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         controller.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        checkForSavedSession(in: .default())
+    }
+
+    /// Start sign-in without waiting for a signed-out Home page. Only X can confirm an existing session.
+    func checkForSavedSession(in store: WKWebsiteDataStore) {
+        store.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self, self.sessionStatus == .unknown, let main = self.mainWindowController else { return }
+            let hasSession = cookies.contains {
+                $0.name == "auth_token" && ($0.domain == ".x.com" || $0.domain == "x.com")
+            }
+            if !hasSession { self.updateSession(.signedOut, from: main) }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -71,8 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Saves every open window (main first) so the next launch reopens them at the same pages and frames.
     private func saveWindowSession() {
-        let controllers = [mainWindowController].compactMap { $0 } + secondaryWindowControllers
-        preferences.windowSession = controllers.compactMap { $0.windowSnapshot() }
+        preferences.windowSession = readerWindows.compactMap { $0.windowSnapshot() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -111,15 +128,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncNotificationsAndDockBadge() {
-        let controllers = [mainWindowController].compactMap { $0 } + secondaryWindowControllers
-        let titles = controllers.flatMap(\.columnUnreadTitles)
+        guard sessionStatus != .signedOut else { return }
+        let titles = readerWindows.flatMap(\.columnUnreadTitles)
         notificationManager.updateUnread(
             titles: titles,
             alertsEnabled: preferences.notificationAlertsEnabled
         )
     }
 
+    private func updateSession(_ status: MinimalXWebEngine.SessionStatus, from source: MainWindowController) {
+        guard status != sessionStatus, sessionStatus != .signedOut else { return }
+        sessionStatus = status
+        guard status == .signedOut else { return }
+        for controller in readerWindows { controller.suspendForSignIn() }
+        notificationManager.resetSession()
+        PhotoViewer.shared.clearCacheAndClose()
+        presentSignInIfNeeded(from: source)
+    }
+
+    private func presentSignInIfNeeded(from source: MainWindowController) {
+        guard sessionStatus == .signedOut else { return }
+        if let window = signInView?.window, window.isVisible, !window.isMiniaturized { return }
+        let front = NSApp.keyWindow?.windowController as? MainWindowController
+        let candidates = [front, source].compactMap { $0 } + readerWindows
+        if let available = candidates.first(where: { $0.canPresentSignIn }) {
+            presentSignIn(from: available)
+        }
+    }
+
+    private func presentSignIn(from controller: MainWindowController) {
+        guard controller.canPresentSignIn else { return }
+        let view = signInView ?? SignInView(frame: .zero)
+        signInView = view
+        view.onSignedIn = { [weak self] in
+            guard let self else { return }
+            self.endSignIn()
+            SharedTabPages.shared.reset()
+            WarmColumnPage.shared.reset()
+            for controller in self.readerWindows { controller.resumeAfterSignIn() }
+        }
+        controller.presentSignIn(view)
+    }
+
+    private func endSignIn() {
+        sessionStatus = .unknown
+        signInView?.stop()
+        signInView = nil
+    }
+
     private func configureWindowController(_ controller: MainWindowController) {
+        controller.onSessionStatus = { [weak self, weak controller] status in
+            guard let controller else { return }
+            self?.updateSession(status, from: controller)
+        }
+        controller.onSignInRequested = { [weak self, weak controller] in
+            guard let controller else { return }
+            self?.presentSignIn(from: controller)
+        }
+        controller.onWindowAvailable = { [weak self, weak controller] in
+            guard let controller else { return }
+            self?.presentSignInIfNeeded(from: controller)
+        }
+        controller.onSignInWindowClosing = { [weak self, weak controller] in
+            guard let self, let controller, let view = self.signInView,
+                  view.window === controller.window else { return }
+            view.removeFromSuperview()
+            if let other = self.readerWindows.first(where: { $0 !== controller && $0.canPresentSignIn }) {
+                self.presentSignIn(from: other)
+            }
+        }
+        if sessionStatus == .signedOut { controller.suspendForSignIn() }
         controller.onMenuStateNeedsUpdate = { [weak self, weak controller] in
             guard let self, let controller else { return }
             if NSApp.keyWindow == nil || NSApp.keyWindow === controller.window {
@@ -129,15 +207,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onUnreadStateDidChange = { [weak self] in
             self?.syncNotificationsAndDockBadge()
         }
-        controller.onSessionCleared = { [weak self] in
-            PhotoViewer.shared.clearCacheAndClose()
-            self?.notificationManager.resetSession()
+        controller.onSessionCleared = { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            self.endSignIn()
+            self.updateSession(.signedOut, from: controller)
         }
         controller.onSessionImported = { [weak self] source in
             guard let self else { return }
-            let controllers = [self.mainWindowController].compactMap { $0 } + self.secondaryWindowControllers
-            for other in controllers where other !== source {
-                other.reloadColumnsAfterSessionImport()
+            self.endSignIn()
+            PhotoViewer.shared.clearCacheAndClose()
+            self.notificationManager.resetSession()
+            for window in self.readerWindows {
+                window.resumeSessionCheck()
+                if window !== source { window.reloadColumnsAfterSessionImport() }
             }
         }
         controller.onOpenChildEngine = { [weak self] childEngine, _, parent in

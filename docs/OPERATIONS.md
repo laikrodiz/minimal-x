@@ -49,7 +49,7 @@ swift test
 
 - Repository root: current working directory containing `Package.swift`, `Sources/MinimalXCore/Resources/`, and `scripts/bundle.sh`.
 - Default build configuration: SwiftPM `release` build for the host macOS architecture (`arm64`).
-- Default bundle metadata: `CFBundleName = Minimal X`, `CFBundleIdentifier = local.minimalx.app`, `CFBundleShortVersionString = 1.5.0`, `LSMinimumSystemVersion = 14.0`, ad-hoc code signature (`codesign --force --sign -`).
+- Default bundle metadata: `CFBundleName = Minimal X`, `CFBundleIdentifier = local.minimalx.app`, version and build number from `scripts/bundle.sh`, `LSMinimumSystemVersion = 14.0`, ad-hoc code signature (`codesign --force --sign -`).
 - Default runtime appearance: Dark (`MinimalXAppearance.dark`), configurable in **View ▸ Appearance** (Dark / Light / Use System Setting).
 
 ## Outputs and Artifacts
@@ -96,7 +96,7 @@ swift test
 
 ## Success
 
-- `swift test` exits `0` with all 77 tests across 7 suites passing. The tests need a graphical login session (WebKit) but not network access.
+- `swift test` exits `0` with all tests passing. The tests need a graphical login session (WebKit) but not network access.
 - `./scripts/bundle.sh` exits `0` and prints `Built launchable app: .../dist/Minimal X.app`.
 - `plutil -lint` reports `OK`.
 - `codesign --verify --strict --verbose=2` reports `valid on disk` and `satisfies its Designated Requirement`.

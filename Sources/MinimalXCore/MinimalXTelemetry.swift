@@ -157,7 +157,6 @@ public struct MinimalXPageState: Sendable, Equatable {
 /// Non-intrusive banner state shown above the web view when user awareness or recovery is helpful.
 public enum MinimalXBannerState: Sendable, Equatable {
     case none
-    case authHint
     case layoutDriftOffer(String)
     case navigationError(String)
     case resourceWarning(String)

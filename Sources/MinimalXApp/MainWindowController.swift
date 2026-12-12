@@ -22,6 +22,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     private let isSecondaryWindow: Bool
     private let columnsStack = NSStackView()
     private let scrollView = NSScrollView()
+    private let sessionCover = SessionCover(frame: .zero)
+    private var suspendedTabs: [MinimalXColumnTabs]?
+    private let isPopup: Bool
+    var onSessionStatus: ((MinimalXWebEngine.SessionStatus) -> Void)?
+    var onSignInRequested: (() -> Void)?
+    var onWindowAvailable: (() -> Void)?
+    var onSignInWindowClosing: (() -> Void)?
     private let documentView = ColumnsDocumentView()
     private var snapWorkItem: DispatchWorkItem?
     private var scrollObserver: NSObjectProtocol?
@@ -91,6 +98,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         isSecondary: Bool? = nil,
         onClose: ((MainWindowController) -> Void)? = nil
     ) {
+        self.isPopup = existingEngine != nil
         self.preferences = preferences
         self.launchForcedFullX = launchForcedFullX
         self.isSecondaryWindow = isSecondary ?? (existingEngine != nil || !columnURLs.isEmpty || parentWindow != nil)
@@ -188,7 +196,73 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// Snapshot of this window and its columns for relaunch, or nil when it is not open on screen.
     func windowSnapshot() -> MinimalXWindowSnapshot? {
         guard let window, window.isVisible || window.isMiniaturized else { return nil }
-        return MinimalXWindowSnapshot(columnTabs: columns.map(\.tabsSnapshot), frame: NSStringFromRect(window.frame))
+        return MinimalXWindowSnapshot(columnTabs: suspendedTabs ?? columns.map(\.tabsSnapshot), frame: NSStringFromRect(window.frame))
+    }
+
+    // MARK: - Sign-in
+
+    @objc private func signIn() { onSignInRequested?() }
+
+    var canPresentSignIn: Bool {
+        guard suspendedTabs != nil, let window else { return false }
+        return window.isVisible && !window.isMiniaturized && window.attachedSheet == nil
+    }
+
+    func suspendForSignIn() {
+        guard !isPopup, suspendedTabs == nil else { return }
+        suspendedTabs = columns.map(\.signInSnapshot)
+        scrollView.isHidden = true
+        sessionCover.setChecking(false)
+        sessionCover.isHidden = false
+        window?.makeFirstResponder(nil)
+        clearHandoffActivity()
+        for column in columns { Task { await column.pauseMedia() } }
+    }
+
+    func presentSignIn(_ view: SignInView) {
+        view.present(in: sessionCover)
+    }
+
+    private func showColumns() {
+        guard !sessionCover.isHidden else { return }
+        sessionCover.isHidden = true
+        scrollView.isHidden = false
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            scrollView.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                scrollView.animator().alphaValue = 1
+            }
+        }
+        activeColumn?.makeWebViewFirstResponder()
+    }
+
+    /// Recreate the saved pages after login. Old web views still contain the signed-out document.
+    func resumeAfterSignIn() {
+        guard let tabs = suspendedTabs else { return }
+        let offset = scrollOffset
+        for column in columns {
+            column.tearDown()
+            columnsStack.removeArrangedSubview(column.view)
+            column.view.removeFromSuperview()
+        }
+        columns.removeAll()
+        resumeSessionCheck()
+        for snapshot in tabs {
+            let url = snapshot.restorablePages[snapshot.activeTab] ?? snapshot.activeTab.rootURL
+            appendColumn(ColumnController(preferences: preferences, launchForcedFullX: launchForcedFullX,
+                                          host: self, startPage: .themed(url), tabs: snapshot))
+        }
+        window?.contentView?.layoutSubtreeIfNeeded()
+        scrollColumns(to: offset, animated: false)
+        refreshColumnChrome()
+        syncAppearance()
+    }
+
+    func resumeSessionCheck() {
+        suspendedTabs = nil
+        sessionCover.setChecking(true)
+        scrollView.isHidden = false
     }
 
     // MARK: - Columns
@@ -373,7 +447,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     /// Clicking anywhere in a column makes it the target of menu commands.
     private func installMouseDownMonitor() {
         mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            if let self, let window = self.window, event.window === window, !self.columns.isEmpty {
+            if let self, let window = self.window, event.window === window, self.sessionCover.isHidden, !self.columns.isEmpty {
                 let x = self.documentView.convert(event.locationInWindow, from: nil).x
                 let index = MinimalXColumnLayout.columnIndex(atX: x, count: self.columns.count)
                 let column = self.columns[index]
@@ -427,6 +501,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     func columnStateDidChange(_ column: ColumnController) {
+        guard columns.contains(where: { $0 === column }) else { return }
+        if !isPopup, suspendedTabs == nil {
+            if let engine = column.engine {
+                let awaitingImport = column.awaitingImportedPage
+                let status = awaitingImport ? .unknown : engine.sessionStatus
+                if status != .unknown { onSessionStatus?(status) }
+                let ready = !awaitingImport && !engine.isLoading && !engine.isContentCovered && engine.lastPageState != nil
+                if status != .signedOut && (status == .signedIn || engine.bannerState != .none || ready) {
+                    showColumns()
+                }
+            } else if column.failedToStart {
+                showColumns()
+            }
+        }
+        guard sessionCover.isHidden else { return }
         if column === activeColumn {
             updateHandoffActivity()
             onMenuStateNeedsUpdate?()
@@ -532,7 +621,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     func columnDidImportSession(_ column: ColumnController) {
-        onSessionCleared?()
         for other in columns where other !== column {
             other.reloadAfterSessionImport()
         }
@@ -563,7 +651,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     /// ⌘W closes the focused column while more than one is open; the red close button closes the window.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if columns.count > 1, NSApp.currentEvent?.type == .keyDown, let column = activeColumn {
+        if sessionCover.isHidden, columns.count > 1, NSApp.currentEvent?.type == .keyDown, let column = activeColumn {
             removeColumn(column)
             return false
         }
@@ -590,6 +678,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
 
     func windowDidBecomeKey(_ notification: Notification) {
         updateHandoffActivity()
+        onWindowAvailable?()
+    }
+
+    func windowDidEndSheet(_ notification: Notification) {
+        onWindowAvailable?()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        onWindowAvailable?()
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -597,6 +694,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     func windowWillClose(_ notification: Notification) {
+        onSignInWindowClosing?()
         clearHandoffActivity()
         if isSecondaryWindow {
             removeMouseDownMonitor()
@@ -669,6 +767,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if !sessionCover.isHidden {
+            switch menuItem.action {
+            case #selector(requestImportSession(_:)), #selector(requestClearLocalSession(_:)),
+                 #selector(selectDarkAppearance(_:)), #selector(selectLightAppearance(_:)),
+                 #selector(selectSystemAppearance(_:)):
+                return true
+            default: return false
+            }
+        }
         if menuItem.action == #selector(newColumn(_:)) {
             return canAddColumn
         }
@@ -745,6 +852,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         scrollView.documentView = documentView
         rootView.addSubview(scrollView)
         window.contentView = rootView
+        sessionCover.frame = rootView.bounds
+        sessionCover.signInButton.target = self
+        sessionCover.signInButton.action = #selector(signIn)
+        sessionCover.isHidden = isPopup
+        rootView.addSubview(sessionCover)
 
         let clip = scrollView.contentView
         NSLayoutConstraint.activate([
@@ -781,7 +893,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     }
 
     private func updateHandoffActivity() {
-        guard window?.isKeyWindow == true,
+        guard sessionCover.isHidden, window?.isKeyWindow == true,
               let url = XHandoffPolicy.handoffURL(for: activeColumn?.currentURL) else {
             clearHandoffActivity()
             return

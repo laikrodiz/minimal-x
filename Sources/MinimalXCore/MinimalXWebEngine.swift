@@ -134,6 +134,8 @@ public final class MinimalXWebEngine: NSObject {
     public var onNativeMenu: ((XNativeMenuRequest) -> Void)?
     /// X's own Grok icon, read from its sidebar once per page (for the app's Grok tab).
     public var onGrokIcon: ((XNavIcon) -> Void)?
+    public private(set) var accountNavigation = XAccountNavigation()
+    public private(set) var hasAccountReport = false
     /// Whether post menus currently open natively (`setOpensMenusNatively` changes it).
     public private(set) var opensMenusNatively: Bool = false
 
@@ -517,10 +519,15 @@ public final class MinimalXWebEngine: NSObject {
         await openInApp(XURLPolicy.searchURL, name: "Search")
     }
 
+    public func openAccountPage(_ url: URL) async {
+        guard XURLPolicy.isPrimaryXWebHost(url) else { return }
+        await openInApp(url, name: "Account page")
+    }
+
     private func openInApp(_ url: URL, name: String) async {
-        let path = url.path
-        let switched = try? await webView.evaluateJavaScript(
-            "globalThis.__minimalXBridge && globalThis.__minimalXBridge.navigateInApp ? globalThis.__minimalXBridge.navigateInApp('\(path)') : false",
+        let switched = try? await webView.callAsyncJavaScript(
+            "return globalThis.__minimalXBridge?.navigateInApp(path) ?? false",
+            arguments: ["path": url.path],
             in: nil,
             contentWorld: .defaultClient
         ) as? Bool
@@ -741,8 +748,10 @@ public final class MinimalXWebEngine: NSObject {
         webView.underPageBackgroundColor = themeColor ?? (isDark ? .black : .white)
     }
 
-    /// Clears all persisted web storage for this store, optionally re-seeding dark `night_mode` and reloading `/home`.
-    public func clearLocalSession(reloadAfterClear: Bool = true, reseedDarkCookie: Bool = false) async {
+    /// Log Out can retain Google’s account chooser. Explicit resets and imports clear the whole store.
+    public func clearLocalSession(
+        reloadAfterClear: Bool = true, reseedDarkCookie: Bool = false, preservingGoogleSignIn: Bool = false
+    ) async {
         healthCheckTask?.cancel()
         healthCheckTask = nil
         finishPullRefreshIndicator()
@@ -752,10 +761,15 @@ public final class MinimalXWebEngine: NSObject {
         popupControllers.removeAll()
 
         let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            websiteDataStore.removeData(ofTypes: dataTypes, modifiedSince: .distantPast) {
-                continuation.resume()
+        if preservingGoogleSignIn {
+            // Let WebKit retain the provider's records in place. Never copy account cookies.
+            let records = await websiteDataStore.dataRecords(ofTypes: dataTypes)
+            let toClear = records.filter {
+                !XURLPolicy.matchesDomain($0.displayName.lowercased(), domain: "google.com", allowSubdomains: true)
             }
+            await websiteDataStore.removeData(ofTypes: dataTypes, for: toClear)
+        } else {
+            await websiteDataStore.removeData(ofTypes: dataTypes, modifiedSince: .distantPast)
         }
 
         if reseedDarkCookie {
@@ -766,6 +780,8 @@ public final class MinimalXWebEngine: NSObject {
         }
 
         lastPageState = nil
+        accountNavigation = XAccountNavigation()
+        hasAccountReport = true
         clearContextTarget()
         isAtTop = true
         noteAuthOrSignedOutFlow()
@@ -790,6 +806,29 @@ public final class MinimalXWebEngine: NSObject {
         if loadHomeAfter {
             await loadHomeEnsuringThemeCookie(resolvedDark: resolvedDark)
         }
+    }
+
+    public enum SessionStatus { case unknown, signedOut, signedIn }
+
+    /// A redirect alone can be temporary. Match the current document before changing the window.
+    public var sessionStatus: SessionStatus {
+        guard let state = lastPageState, !revealGate.isStale(state),
+              let url = currentURL, XURLPolicy.isPrimaryXWebHost(url),
+              let reported = URL(string: state.url), reported.host == url.host,
+              reported.scheme == url.scheme, reported.path == url.path else { return .unknown }
+        if state.hasLoggedInMarker {
+            return state.hasPrimaryColumn && !state.authOrChallengeDetected &&
+                XURLPolicy.isMinimalModeEligible(url: url) ? .signedIn : .unknown
+        }
+        let login = url.path == "/login" || url.path == "/i/flow/login" ||
+            (url.path == "/i/jf/onboarding/web" &&
+                URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(
+                    URLQueryItem(name: "mode", value: "login")) == true)
+        if login || (state.hasSignedOutMarker && (url.path == "/" || url.path.isEmpty ||
+            (XURLPolicy.isMinimalModeEligible(url: url) && !state.authOrChallengeDetected))) {
+            return .signedOut
+        }
+        return .unknown
     }
 
     /// Whether the page is X's signed-out start page or its sign-in flow (not a security challenge),
@@ -1007,20 +1046,13 @@ public final class MinimalXWebEngine: NSObject {
                 healthCheckTask = nil
                 if case .layoutDriftOffer = bannerState {
                     updateBanner(.none)
-                } else if case .authHint = bannerState {
-                    updateBanner(.none)
                 }
             case .minimalHome:
-                if case .authHint = bannerState {
-                    updateBanner(.none)
-                }
                 scheduleHealthCheckIfNeeded()
             case .minimalThread, .minimalBrowse, .overlayOnX:
                 healthCheckTask?.cancel()
                 healthCheckTask = nil
                 if case .layoutDriftOffer = bannerState {
-                    updateBanner(.none)
-                } else if case .authHint = bannerState {
                     updateBanner(.none)
                 }
             case .standardX:
@@ -1031,15 +1063,11 @@ public final class MinimalXWebEngine: NSObject {
                 healthCheckTask = nil
                 if case .layoutDriftOffer = bannerState {
                     updateBanner(.none)
-                } else if case .authHint = bannerState {
-                    updateBanner(.none)
                 }
             case .external, .blocked:
                 healthCheckTask?.cancel()
                 healthCheckTask = nil
                 if case .layoutDriftOffer = bannerState {
-                    updateBanner(.none)
-                } else if case .authHint = bannerState {
                     updateBanner(.none)
                 }
             }
@@ -1104,9 +1132,6 @@ public final class MinimalXWebEngine: NSObject {
             if !revealGate.isContentCovered {
                 finishPullRefreshIndicator()
             }
-            if case .authHint = bannerState {
-                updateBanner(.none)
-            }
         } else if state.minimalActive && state.tweetCount > 0 {
             if !revealGate.isContentCovered {
                 finishPullRefreshIndicator()
@@ -1114,8 +1139,6 @@ public final class MinimalXWebEngine: NSObject {
             healthCheckTask?.cancel()
             healthCheckTask = nil
             if case .layoutDriftOffer = bannerState {
-                updateBanner(.none)
-            } else if case .authHint = bannerState {
                 updateBanner(.none)
             }
         } else if state.reason == .notLoggedIn {
@@ -1353,6 +1376,17 @@ extension MinimalXWebEngine: WKScriptMessageHandler {
             return
         }
 
+        if dictionary["kind"] as? String == "accountNavigation" {
+            guard let url = message.frameInfo.request.url, XURLPolicy.isPrimaryXWebHost(url) else { return }
+            let navigation = XAccountNavigation(dictionary)
+            if !hasAccountReport || navigation != accountNavigation {
+                hasAccountReport = true
+                accountNavigation = navigation
+                onStateChange?()
+            }
+            return
+        }
+
         if dictionary["kind"] as? String == "grokIcon" {
             if let icon = XNavIcon.parse(dictionary) { onGrokIcon?(icon) }
             return
@@ -1442,6 +1476,8 @@ extension MinimalXWebEngine: WKNavigationDelegate {
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === self.webView else { return }
+        accountNavigation = XAccountNavigation()
+        hasAccountReport = false
         isAtTop = true
         self.webView.pageTextFocus = nil // a new document: unknown until its bridge reports
         clearContextTarget()

@@ -1,15 +1,13 @@
 import AppKit
 import MinimalXCore
 
-/// Compact, non-intrusive status banner displayed above the web view for auth hints,
-/// layout drift recovery offers, or load errors.
+/// Compact, non-intrusive status banner displayed above the web view for layout drift or load errors.
 @MainActor
 final class MinimalXBannerView: NSView {
     var onSwitchToFullX: (() -> Void)?
     var onReload: (() -> Void)?
     var onOpenInSafari: (() -> Void)?
     var onDismiss: (() -> Void)?
-    var onImportSession: (() -> Void)?
 
     private let stackView = NSStackView()
     private let iconView = NSImageView()
@@ -40,18 +38,6 @@ final class MinimalXBannerView: NSView {
             isHidden = true
             heightConstraint?.isActive = true
             return
-
-        case .authHint:
-            configure(
-                symbolName: "person.badge.key",
-                tint: .controlAccentColor,
-                message: "Use a passkey? Sign in to x.com in Chrome, Safari or Firefox, then bring that session here.",
-                primaryTitle: "Import Session…",
-                primaryHandler: { [weak self] in self?.onImportSession?() },
-                secondaryTitle: nil,
-                secondaryHandler: nil,
-                showDismiss: true
-            )
 
         case .layoutDriftOffer(let text):
             configure(

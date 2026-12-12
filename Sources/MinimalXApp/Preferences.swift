@@ -5,7 +5,9 @@ import MinimalXCore
 @MainActor
 final class MinimalXPreferences {
     private enum Keys {
-        static let minimalModeEnabled = "minimalModeEnabled"
+        // The former sidebar button persisted its open state. Start the new menu
+        // with a full-width feed and remember subsequent choices in View.
+        static let minimalModeEnabled = "minimalModeWithAccountMenu"
         static let hideInlineComposer = "hideInlineComposer"
         static let webInspectorEnabled = "webInspectorEnabled"
         static let appearance = "appearance"

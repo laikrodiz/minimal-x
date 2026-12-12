@@ -47,12 +47,7 @@ final class ColumnController: NSObject {
     static let trafficLightInset: CGFloat = 76
     private static let barSideInset: CGFloat = 8
 
-    // Bar layout: [close] [left panel]  ·  [Home | Notifications | Search]  ·  [new column] [more].
-    // xmark = close this column (only with 2+ columns); sidebar.left = X's left panel, a toggle that
-    // keeps one shape and only changes brightness (white = shown, grey = hidden); the centered
-    // switcher picks the tab on screen; rectangle.portrait.badge.plus = one more column.
-    private static let leftPanelSymbol = "sidebar.left"
-
+    private let accountMenu = AccountMenu()
     let view = ColumnContainerView()
     private let barView = ColumnBarView()
     private let bannerView = MinimalXBannerView()
@@ -64,7 +59,7 @@ final class ColumnController: NSObject {
 
     private var leadingInsetConstraint: NSLayoutConstraint?
     private var barHeightConstraint: NSLayoutConstraint?
-    private var modeToggleButton: BarIconButton!
+    private var accountButton: BarIconButton!
     private var closeButton: BarIconButton!
     private var addColumnButton: BarIconButton!
     private var moreButton: BarIconButton!
@@ -80,12 +75,17 @@ final class ColumnController: NSObject {
     private var nativeMenusObserver: NSObjectProtocol?
     private var contextMenuLinkURL: URL?
     private var contextMenuPhotoURL: URL?
-    /// The user closed the "Import Session" offer on the sign-in page; it stays away until the next import.
-    private var signInOfferDismissed = false
+    /// Keep a tab's last page when X redirects it to sign-in.
+    private var readingPages: [XPageSection: URL] = [:]
     /// Set after a session import until Home reports whether X accepted it.
     private var importCheckDeadline: Date?
-    /// The banner on screen: the engine's own, or the "Import Session" offer on X's sign-in pages.
-    private var shownBannerState: MinimalXBannerState = .none
+    private var documentBeforeImport: String?
+
+    /// A page from the previous session can still report changes while Home reloads.
+    var awaitingImportedPage: Bool {
+        guard let documentBeforeImport else { return false }
+        return engine?.lastPageState?.documentID == documentBeforeImport
+    }
 
     // Tabs: switching shows an already-live page, so it never reloads and each tab keeps its scroll
     // position and history. Home is this column's own page. Notifications and Search are the app's
@@ -124,6 +124,8 @@ final class ColumnController: NSObject {
         let restored = tabs?.restorablePages ?? [:]
         let active = tabs?.activeTab ?? (existingEngine != nil ? .home : XPageSection.tab(for: startURL))
         self.activeTab = active
+        self.readingPages = restored
+        self.readingPages[active] = startURL ?? active.rootURL
         self.pendingTabPages = restored.filter { $0.key != active }
         super.init()
         buildViews()
@@ -157,6 +159,7 @@ final class ColumnController: NSObject {
     // MARK: - State
 
     var currentURL: URL? { engine?.currentURL }
+    var failedToStart: Bool { !errorPlaceholder.isHidden }
 
     /// Page to copy into a new column: the page on screen.
     var pageForCopy: URL {
@@ -175,6 +178,14 @@ final class ColumnController: NSObject {
             if let url = tabEngine.currentURL { pages[tab] = url }
         }
         pages[activeTab] = pageForCopy
+        return MinimalXColumnTabs(active: activeTab, pages: pages)
+    }
+
+    var signInSnapshot: MinimalXColumnTabs {
+        var pages = tabsSnapshot.restorablePages
+        for (tab, engine) in tabEngines where XPageSection.needsRootReload(engine.currentURL) {
+            pages[tab] = readingPages[tab] ?? tab.rootURL
+        }
         return MinimalXColumnTabs(active: activeTab, pages: pages)
     }
 
@@ -270,7 +281,6 @@ final class ColumnController: NSObject {
         if view.appearance?.name != wanted {
             view.appearance = NSAppearance(named: wanted)
         }
-        syncToggleButtons()
         for tabEngine in allEngines {
             tabEngine.applyAppearance(isDark: isDark, themeColor: canvasColor)
         }
@@ -449,18 +459,18 @@ final class ColumnController: NSObject {
 
     /// Brings the banner, loading hairline, pull ring, theme, switcher, and menus in line with the tab on screen.
     private func refreshVisibleChrome() {
+        syncAccountButton()
         guard let engine else {
-            showBanner(.none)
+            bannerView.apply(state: .none)
             progressHairlineView.update(progress: 0.1, isLoading: true)
             pullIndicatorView.update(state: .idle, isRefreshing: false)
             syncPageSwitcher()
             host?.columnStateDidChange(self)
             return
         }
-        applyBanner(for: engine)
+        bannerView.apply(state: engine.bannerState)
         updateHairline(for: engine)
         pullIndicatorView.update(state: .idle, isRefreshing: engine.isPullRefreshing)
-        syncToggleButtons()
         syncPageSwitcher()
         host?.columnThemeDidChange(self)
         host?.columnStateDidChange(self)
@@ -500,6 +510,31 @@ final class ColumnController: NSObject {
 
     @objc func closeColumn(_ sender: Any?) {
         host?.columnRequestsClose(self)
+    }
+
+    @objc private func showAccountMenu(_ sender: Any?) {
+        guard let engine else { return }
+        noteActive()
+        let menu = AccountMenu.make(
+            for: engine.accountNavigation, target: self,
+            action: #selector(openAccountItem(_:)), logOutAction: #selector(requestLogOut(_:))
+        )
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: accountButton.bounds.height + 4), in: accountButton)
+    }
+
+    @objc private func openAccountItem(_ item: NSMenuItem) {
+        guard let page = item.representedObject as? URL else { return }
+        // Shared tabs belong to all columns. Open account pages in this column's own tab.
+        if activeTab != .home {
+            if tabEngines[.home] == nil {
+                pendingTabPages[.home] = page
+                selectTab(.home)
+                return
+            }
+            selectTab(.home)
+        }
+        guard let home = tabEngines[.home] else { return }
+        Task { await home.openAccountPage(page) }
     }
 
     @objc func showMoreMenu(_ sender: Any?) {
@@ -736,56 +771,44 @@ final class ColumnController: NSObject {
         setZoom(1.0)
     }
 
+    @objc private func requestLogOut(_ sender: Any?) {
+        confirmClearLocalSession(keepingGoogleSignIn: true)
+    }
+
     @objc func requestClearLocalSession(_ sender: Any?) {
+        confirmClearLocalSession(keepingGoogleSignIn: false)
+    }
+
+    private func confirmClearLocalSession(keepingGoogleSignIn: Bool) {
         guard let window = view.window else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Clear Local Session?"
-        alert.informativeText = "This removes locally stored X cookies, cache, and website data on this Mac, then reloads the X sign-in page. It does not revoke sessions on other devices."
-        alert.addButton(withTitle: "Clear Local Session")
+        alert.messageText = keepingGoogleSignIn ? "Log Out of Minimal X?" : "Clear Local Session?"
+        alert.informativeText = keepingGoogleSignIn
+            ? "This signs you out of X in all Minimal X windows. Google may stay signed in. To remove Google data too, choose Session → Clear Local Session."
+            : "This removes all website data in Minimal X, including saved Google sign-ins. It does not sign you out on other devices."
+        alert.addButton(withTitle: keepingGoogleSignIn ? "Log Out" : "Clear Local Session")
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertFirstButtonReturn else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard let current = self.engine else { return }
                 // The shared pages were signed in with the data being cleared: close them (columns
                 // showing them fall back to Home); they start again at their root when next chosen.
                 self.sharedPages.reset()
                 WarmColumnPage.shared.reset()
                 self.pendingTabPages.removeAll()
+                await current.clearLocalSession(
+                    reloadAfterClear: false, reseedDarkCookie: self.isResolvedDark,
+                    preservingGoogleSignIn: keepingGoogleSignIn
+                )
                 self.host?.columnDidClearLocalSession(self)
-                if let home = self.tabEngines[.home] {
-                    await home.clearLocalSession(reloadAfterClear: true, reseedDarkCookie: self.isResolvedDark)
-                }
             }
         }
     }
 
     // MARK: - Session Import
-
-    private func showBanner(_ state: MinimalXBannerState) {
-        shownBannerState = state
-        bannerView.apply(state: state)
-    }
-
-    private func wantsSignInOffer(_ engine: MinimalXWebEngine) -> Bool {
-        engine.bannerState == .none && !signInOfferDismissed && engine.isSignedOutOrSigningIn
-    }
-
-    /// Shows the engine's banner, or the "Import Session" offer on X's sign-in pages.
-    private func applyBanner(for engine: MinimalXWebEngine) {
-        showBanner(wantsSignInOffer(engine) ? .authHint : engine.bannerState)
-    }
-
-    /// On page state changes, only adds or removes the sign-in offer; other banners keep their own updates.
-    private func updateSignInOffer(for engine: MinimalXWebEngine) {
-        let wants = wantsSignInOffer(engine)
-        if wants, shownBannerState != .authHint {
-            showBanner(.authHint)
-        } else if !wants, shownBannerState == .authHint {
-            showBanner(engine.bannerState)
-        }
-    }
 
     /// Asks for what the user copied from a browser signed in to X, and makes it this Mac's X session.
     /// Text already on the clipboard is filled in when it holds a session.
@@ -876,7 +899,6 @@ final class ColumnController: NSObject {
         sharedPages.reset()
         WarmColumnPage.shared.reset()
         pendingTabPages.removeAll()
-        signInOfferDismissed = false
         if activeTab != .home {
             selectTab(.home)
         }
@@ -915,8 +937,9 @@ final class ColumnController: NSObject {
     func reloadAfterSessionImport() {
         // Shared tabs were closed by the importing column, which brings this column back to Home.
         pendingTabPages.removeAll()
-        signInOfferDismissed = false
         guard let home = tabEngines[.home] else { return }
+        documentBeforeImport = home.lastPageState?.documentID
+        accountMenu.update(accountButton, avatar: nil)
         Task { @MainActor [weak self] in
             guard let self else { return }
             await home.loadHomeEnsuringThemeCookie(resolvedDark: self.isResolvedDark)
@@ -940,7 +963,6 @@ final class ColumnController: NSObject {
     }
 
     private func stateChanged() {
-        syncToggleButtons()
         host?.columnStateDidChange(self)
     }
 
@@ -994,7 +1016,8 @@ final class ColumnController: NSObject {
                 self.errorPlaceholder.stringValue = "Minimal X could not start: \(error.localizedDescription)"
                 self.errorPlaceholder.isHidden = false
                 self.updateLoadingSpinner()
-                self.showBanner(.resourceWarning(error.localizedDescription))
+                self.bannerView.apply(state: .resourceWarning(error.localizedDescription))
+                self.host?.columnStateDidChange(self)
             }
         }
     }
@@ -1178,7 +1201,8 @@ final class ColumnController: NSObject {
         }
         created.onBannerChange = { [weak self, weak created] state in
             guard let self, let created, self.isOnScreen(created) else { return }
-            self.applyBanner(for: created)
+            self.bannerView.apply(state: state)
+            self.host?.columnStateDidChange(self)
         }
         created.onThemeColorChange = { [weak self, weak created] _ in
             guard let self, let created, self.isOnScreen(created) else { return }
@@ -1189,22 +1213,24 @@ final class ColumnController: NSObject {
             self.pullIndicatorView.update(state: visual, isRefreshing: isRefreshing)
         }
         created.onStateChange = { [weak self, weak created] in
-            guard let self, let created else { return }
+            guard let self, let created, !self.isTornDown else { return }
             // Hidden tabs still update the unread badge (it reads every tab's title).
             self.syncPageSwitcher()
+            if created.sessionStatus == .signedIn, let url = created.currentURL {
+                self.readingPages[tab] = url
+            }
             self.checkImportedSessionIfNeeded(created)
             guard self.isOnScreen(created) else { return }
-            self.updateSignInOffer(for: created)
-            self.syncToggleButtons()
+            self.syncAccountButton()
             self.host?.columnStateDidChange(self)
             self.updateHairline(for: created)
             self.logNavigationStateIfNeeded(for: created)
         }
 
         if launchForcedFullX && tabEngines.count == 1 {
-            showBanner(.resourceWarning("Option key held at launch — started in Full X mode."))
+            bannerView.apply(state: .resourceWarning("Option key held at launch — started in Full X mode."))
         } else if isOnScreen(created) {
-            applyBanner(for: created)
+            bannerView.apply(state: created.bannerState)
         }
         if isOnScreen(created) {
             refreshVisibleChrome()
@@ -1372,14 +1398,14 @@ final class ColumnController: NSObject {
 
         closeButton = makeBarButton(symbol: "xmark", tooltip: "Close Column (⌘W)", action: #selector(closeColumn(_:)), pointSize: 11, weight: .semibold)
         closeButton.isDestructive = true
-        modeToggleButton = makeBarButton(symbol: Self.leftPanelSymbol, tooltip: "Show Left Panel (⌘⇧M)", action: #selector(toggleMinimalMode(_:)))
+        accountButton = makeBarButton(symbol: "person.crop.circle", tooltip: "Account menu", action: #selector(showAccountMenu(_:)), pointSize: 17)
         addColumnButton = makeBarButton(symbol: "rectangle.portrait.badge.plus", tooltip: "New Column (⌘T)", action: #selector(addColumnCopy(_:)))
         moreButton = makeBarButton(symbol: "ellipsis", tooltip: "More", action: #selector(showMoreMenu(_:)))
         pageSwitcher.onSelect = { [weak self] section in
             self?.selectTab(section)
         }
 
-        let leftStack = NSStackView(views: [closeButton, modeToggleButton])
+        let leftStack = NSStackView(views: [closeButton, accountButton])
         let rightStack = NSStackView(views: [addColumnButton, moreButton])
         for stack in [leftStack, rightStack] {
             stack.orientation = .horizontal
@@ -1446,7 +1472,7 @@ final class ColumnController: NSObject {
             errorPlaceholder.leadingAnchor.constraint(greaterThanOrEqualTo: webContainer.leadingAnchor, constant: 24),
             errorPlaceholder.trailingAnchor.constraint(lessThanOrEqualTo: webContainer.trailingAnchor, constant: -24),
         ])
-        syncToggleButtons()
+        syncAccountButton()
         updateLoadingSpinner()
     }
 
@@ -1473,15 +1499,17 @@ final class ColumnController: NSObject {
         return button
     }
 
-    private func syncToggleButtons() {
-        guard modeToggleButton != nil else { return }
-        let minimal = isMinimalModeEnabled
-        modeToggleButton.image = toggleImage(
-            Self.leftPanelSymbol,
-            isShown: !minimal,
-            description: minimal ? "Left Panel Hidden (Minimal Mode)" : "Left Panel Visible (Full X)"
-        )
-        modeToggleButton.toolTip = minimal ? "Show Left Panel (⌘⇧M)" : "Hide Left Panel (⌘⇧M)"
+    private func syncAccountButton() {
+        accountButton.isEnabled = engine != nil
+        // Keep the picture while a new document is waiting for its account controls.
+        // A confirmed removal, sign-out or import must clear the previous identity.
+        guard let engine else { return }
+        if awaitingImportedPage || engine.sessionStatus == .signedOut {
+            accountMenu.update(accountButton, avatar: nil)
+        } else if engine.hasAccountReport {
+            let account = engine.accountNavigation
+            accountMenu.update(accountButton, avatar: account.avatar, profile: account.profile)
+        }
     }
 
     /// Page title used for X's unread count (preferring this column's Home tab). Only X's own pages
@@ -1507,23 +1535,6 @@ final class ColumnController: NSObject {
         host?.columnUnreadStateDidChange(self)
     }
 
-    /// Bakes the state color into the symbol so the white/grey state survives any button tinting.
-    private func toggleImage(_ symbol: String, isShown: Bool, description: String) -> NSImage? {
-        // Resolve concrete colors for the current appearance: dynamic colors inside a baked image
-        // can resolve against the wrong appearance and vanish.
-        let appearance = view.effectiveAppearance
-        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let color: NSColor = isShown
-            ? (isDark ? .white : .black)
-            : NSColor(white: isDark ? 0.42 : 0.62, alpha: 1)
-        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)?
-            .withSymbolConfiguration(config)
-        image?.isTemplate = false
-        return image
-    }
-
     private func wireBannerActions() {
         bannerView.onSwitchToFullX = { [weak self] in
             guard let self else { return }
@@ -1539,14 +1550,8 @@ final class ColumnController: NSObject {
         }
         bannerView.onDismiss = { [weak self] in
             guard let self else { return }
-            if self.shownBannerState == .authHint {
-                self.signInOfferDismissed = true
-            }
             self.engine?.dismissBanner()
-            self.showBanner(.none)
-        }
-        bannerView.onImportSession = { [weak self] in
-            self?.requestImportSession(nil)
+            self.bannerView.apply(state: .none)
         }
     }
 
