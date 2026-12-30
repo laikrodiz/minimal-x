@@ -2370,6 +2370,157 @@ struct WebKitIntegrationTests {
         #expect(harness.engine.isLoading == false)
     }
 
+    @Test("Compact Home hides only the account row and keeps the feed tabs and native account")
+    func compactHomeHeader() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        let html = """
+        <!doctype html><meta http-equiv="Content-Security-Policy" content="img-src 'none'; style-src 'none'">
+        <div data-app-frame><main>
+          <header data-page-header data-top-chrome>
+            <h1>Home</h1>
+            <div id="account-row">
+              <div><button aria-label="Account menu"><img alt="@reader" src="https://pbs.twimg.com/profile_images/123/one.jpg"></button></div>
+              <a href="/home">X</a><div><a href="/i/premium_sign_up">Subscribe</a></div>
+            </div>
+            <div id="feeds"><div role="tablist"><button role="tab" data-pinned-timeline>For you</button>
+              <button role="tab" data-pinned-timeline>Following</button></div><button>+</button></div>
+          </header>
+          <div role="article"><article><button><img alt="@author" src="https://pbs.twimg.com/profile_images/456/post.jpg"></button></article></div>
+        </main><nav data-bottom-bar><a href="/home">Home</a><a href="/notifications">Alerts</a><a href="/i/chat">Chat</a></nav></div>
+        """
+        let engine = harness.engine
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        let layout = """
+        ({hidden: !document.getElementById('account-row').getClientRects().length,
+          tabs: [...document.querySelectorAll('#feeds button')].filter(n => n.getClientRects().length).length})
+        """
+        let compact = try await harness.evalDict(layout)
+        #expect(compact["hidden"] as? Bool == true)
+        #expect(compact["tabs"] as? Int == 3)
+        #expect(engine.accountNavigation.profile?.path == "/reader")
+        #expect(engine.accountNavigation.avatar?.lastPathComponent == "one.jpg")
+        #expect(engine.accountNavigation.messages.path == "/i/chat")
+        engine.setMinimalModeEnabled(false)
+        _ = await engine.pushConfigurationToBridge()
+        let full = try await harness.evalDict(layout)
+        #expect(full["hidden"] as? Bool == false)
+        engine.setMinimalModeEnabled(true)
+        _ = await engine.pushConfigurationToBridge()
+        _ = try await harness.evalDict("""
+        (() => { const row = document.getElementById('account-row'); row.replaceWith(row.cloneNode(true)); return {}; })()
+        """)
+        let replaced = try await harness.evalDict(layout)
+        #expect(replaced["hidden"] as? Bool == true)
+        try await harness.loadFixture(html: html, url: "https://x.com/notifications")
+        let alerts = try await harness.evalDict(layout)
+        #expect(alerts["hidden"] as? Bool == false)
+    }
+
+    @Test("X’s compact layout loads without a splash retry or warning in both feed modes")
+    func compactFeedLoadsWithoutWarnings() async throws {
+        for minimal in [true, false] {
+            let harness = try await FixtureHarness(options: MinimalXEngineOptions(
+                initialMinimalModeEnabled: minimal, healthCheckDelaySeconds: 0.3,
+                presentPopupWindows: false, stallTimeoutSeconds: 0.2
+            ))
+            defer { harness.cleanup() }
+            let html = """
+            <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+              <div data-app-frame>
+                <main><header data-page-header></header><section><ul><li>
+                  <div role="article"><article role="none"><a href="/reader/status/123">Post</a></article></div>
+                </li></ul></section></main>
+                <nav data-bottom-bar>
+                  <a href="/home">Home</a><a href="/explore">Explore</a>
+                  <a href="/notifications">Alerts</a><a href="/i/chat">Chat</a>
+                </nav>
+              </div>
+            </body></html>
+            """
+            try await harness.loadFixture(html: html, url: "https://x.com/home")
+            let engine = harness.engine
+            try await Task.sleep(for: .milliseconds(520))
+            #expect(engine.sessionStatus == .signedIn)
+            #expect(engine.lastPageState?.tweetCount == 1)
+            #expect(engine.isContentCovered == false)
+            #expect(engine.bannerState == .none)
+            #expect(harness.stallReloadCount == 0)
+
+            // Tabs like Grok have the same navigation and no posts.
+            try await harness.loadFixture(html: html.replacingOccurrences(
+                of: #"<article role="none"><a href="/reader/status/123">Post</a></article>"#, with: ""
+            ), url: "https://x.com/i/grok")
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(engine.sessionStatus == .signedIn)
+            #expect(harness.stallReloadCount == 0)
+        }
+    }
+
+    @Test("A public compact thread can render without being mistaken for a signed-in account")
+    func compactPublicPostIsNotASplash() async throws {
+        let harness = try await FixtureHarness(options: MinimalXEngineOptions(
+            healthCheckDelaySeconds: 0, presentPopupWindows: false, stallTimeoutSeconds: 0.2
+        ))
+        defer { harness.cleanup() }
+        let html = """
+        <div data-app-frame><main><div role="article"><article role="none">
+          <a href="/home">Home</a><a href="/notifications">Alerts</a>
+        </article></div></main></div>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/reader/status/123")
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(harness.engine.sessionStatus == .unknown)
+        #expect(harness.engine.isContentCovered == false)
+        #expect(harness.stallReloadCount == 0)
+        #expect(harness.engine.bannerState == .none)
+    }
+
+    @Test("An unavailable bridge cannot confirm a stall from an old loading snapshot")
+    func staleSnapshotDoesNotTriggerReload() async throws {
+        let harness = try await FixtureHarness(options: MinimalXEngineOptions(
+            healthCheckDelaySeconds: 0, presentPopupWindows: false, stallTimeoutSeconds: 0.4
+        ))
+        defer { harness.cleanup() }
+        try await harness.loadFixture(html: "<div id='placeholder'></div>", url: "https://x.com/home")
+        _ = try await harness.engine.webView.evaluateJavaScript(
+            "globalThis.__minimalXBridge.evaluate = () => null; true", in: nil, contentWorld: .defaultClient
+        )
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(harness.stallReloadCount == 0)
+    }
+
+    @Test("A late same-document recovery clears only the splash warning and resets its retry")
+    func stalledPageRecoversWithoutAnotherNavigation() async throws {
+        let harness = try await FixtureHarness(options: MinimalXEngineOptions(
+            initialMinimalModeEnabled: false, healthCheckDelaySeconds: 0,
+            presentPopupWindows: false, stallTimeoutSeconds: 0.2
+        ))
+        defer { harness.cleanup() }
+        let engine = harness.engine
+        let url = "https://x.com/home"
+        let splash = "<div id='react-root'><div id='placeholder'><svg></svg></div></div>"
+        try await harness.loadFixture(html: splash, url: url)
+        try await harness.waitUntil(timeoutSeconds: 2) { harness.stallReloadCount == 1 }
+        try await harness.loadFixture(html: splash, url: url)
+        try await harness.waitUntil(timeoutSeconds: 2) { engine.bannerState != .none }
+        _ = try await harness.evalDict("""
+        (() => {
+          document.body.innerHTML = '<header role="banner"><button data-testid="SideNav_AccountSwitcher_Button"></button></header><main><div data-testid="primaryColumn"><article data-testid="tweet">Loaded</article></div></main>';
+          return {};
+        })()
+        """)
+        try await harness.waitUntil(timeoutSeconds: 2) { engine.sessionStatus == .signedIn }
+        #expect(engine.bannerState == .none)
+        engine.webView(engine.webView, didFailProvisionalNavigation: nil, withError: URLError(.notConnectedToInternet))
+        _ = await engine.evaluateMinimalBridge()
+        #expect(engine.bannerState != .none)
+        try await harness.loadFixture(html: splash, url: url)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(harness.stallReloadCount == 2)
+        #expect(engine.bannerState == .none)
+    }
+
     @Test("A full load stuck on X's splash reloads once bypassing cache, then shows a Reload banner; signed-out pages are left alone")
     func stalledSplashLoadRecovers() async throws {
         let harness = try await FixtureHarness(
@@ -2839,6 +2990,101 @@ struct WebKitIntegrationTests {
         #expect(harness.engine.lastContextLinkURL == nil)
         #expect(harness.engine.lastContextPhotoURL == nil)
     }
+    @Test("Compact post actions use the post's own link, preserve X's buttons and match only their own menus")
+    func compactPostControls() async throws {
+        let harness = try await FixtureHarness(options: MinimalXEngineOptions(
+            healthCheckDelaySeconds: 0, presentPopupWindows: false, opensMenusNatively: true
+        ))
+        defer { harness.cleanup() }
+        let engine = harness.engine
+        var opened: [URL] = []
+        var replies: [URL] = []
+        var menus: [XNativeMenuRequest] = []
+        engine.onOpenURLInNewWindow = { opened.append($0) }
+        engine.onReplyInPanel = { replies.append($0); return true }
+        engine.onNativeMenu = { menus.append($0) }
+        let html = """
+        <!doctype html><html><head>\(Self.strictCSPMeta)</head><body>
+        <div data-app-frame><main><div role="article"><article role="none">
+          <div><div><a data-base-ui-tooltip-trigger href="/reader/status/123">1h</a></div>
+            <div><button id="more" data-slot="xds-menu-trigger" aria-haspopup="menu">More</button></div>
+          </div>
+          <article><a data-base-ui-tooltip-trigger href="/quoted/status/404">Quoted</a></article>
+          <div role="group">
+            <div data-engagement-action="reply"><button id="reply">Reply</button></div>
+            <div data-engagement-action="retweet"><button id="repost" data-slot="xds-menu-trigger" aria-haspopup="menu">Repost</button></div>
+            <button id="share" data-engagement-action="share" data-slot="xds-menu-trigger" aria-haspopup="menu">Share</button>
+          </div>
+        </article></div></main>
+        <nav data-bottom-bar><a href="/home">Home</a><a href="/notifications">Alerts</a></nav></div>
+        </body></html>
+        """
+        try await harness.loadFixture(html: html, url: "https://x.com/home")
+        let result = try await harness.evalDict("""
+        (() => {
+          document.querySelector('[data-xmin-open-panel] button')?.click();
+          document.getElementById('reply').click();
+          return {count:document.querySelectorAll('[data-xmin-open-panel]').length};
+        })()
+        """)
+        #expect(result["count"] as? Int == 1)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(opened.map(\.path) == ["/reader/status/123"])
+        #expect(replies.map(\.path) == ["/reader/status/123"])
+        for name in ["more", "repost", "share"] {
+            _ = try await harness.evalDict("""
+            (() => {
+              const trigger = document.getElementById('\(name)');
+              trigger.click();
+              const other = document.createElement('div');
+              other.setAttribute('role','menu');
+              other.setAttribute('data-slot','xds-menu-content');
+              other.setAttribute('aria-labelledby','unrelated');
+              other.innerHTML='<div role="menuitem">Wrong</div>';
+              document.body.append(other);
+              const menu=other.cloneNode(true);
+              menu.id='choices';
+              menu.setAttribute('aria-labelledby',trigger.id);
+              menu.innerHTML='<div role="menuitem">Copy link</div>';
+              document.body.append(menu);
+              return {};
+            })()
+            """)
+            try await Task.sleep(for: .milliseconds(100))
+            let request = try #require(menus.last)
+            #expect(request.items.first?.title == "Copy link")
+            #expect(request.isShareMenu == (name == "share"))
+            #expect(request.postURL?.path == "/reader/status/123")
+            await engine.cancelNativeMenu(request.id)
+            _ = try await harness.evalDict("(()=>{document.querySelectorAll('[role=menu]').forEach(n=>n.remove());return {}})()")
+        }
+        #expect(menus.count == 3)
+    }
+
+    @Test("A requested compact thread reply opens only the matching post's editor")
+    func compactReplyEditor() async throws {
+        let harness = try await FixtureHarness()
+        defer { harness.cleanup() }
+        let post = try #require(URL(string: "https://x.com/reader/status/123"))
+        let html = """
+        <div data-app-frame><main><article>
+          <a data-base-ui-tooltip-trigger href="/reader/status/123">1h</a>
+          <div role="group"><div data-engagement-action="reply"><button id="open">Reply</button></div></div>
+        </article></main><nav data-bottom-bar><a href="/home">Home</a><a href="/notifications">Alerts</a></nav></div>
+        """
+        try await harness.loadFixture(html: html, url: post.absoluteString)
+        _ = try await harness.evalDict("""
+        (() => {document.getElementById('open').onclick=()=>{
+          const box=document.createElement('textarea');document.body.append(box);box.focus();
+        };return {}})()
+        """)
+        harness.engine.focusReplyBox(forPost: post)
+        try await Task.sleep(for: .milliseconds(200))
+        let result = try await harness.evalDict("({count:document.querySelectorAll('textarea').length, focused:document.activeElement?.tagName})")
+        #expect(result["count"] as? Int == 1)
+        #expect(result["focused"] as? String == "TEXTAREA")
+    }
+
     @Test("Post ⋯ and Repost menus hide before paint, open natively, and fall back to X's menu")
     func nativePostMenus() async throws {
         let harness = try await FixtureHarness(

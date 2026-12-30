@@ -147,6 +147,7 @@ public final class MinimalXWebEngine: NSObject {
     private var stallWatchdogTask: Task<Void, Never>?
     /// URL already retried once after X stalled on its splash; a second stall shows a banner instead.
     private var stallRetriedURL: String?
+    private static let stallBanner = MinimalXBannerState.navigationError("X did not finish loading this page.")
     /// The banner shown by `handleSlowCoveredPage`, cleared once the page reveals.
     private var isShowingSlowLoadBanner = false
     /// Performs the cache-bypassing recovery reload (tests replace it to avoid network loads).
@@ -1090,7 +1091,8 @@ public final class MinimalXWebEngine: NSObject {
         } catch {
             Self.logger.debug("Bridge evaluation skipped: \(error.localizedDescription, privacy: .public)")
         }
-        return lastPageState
+        // A failed check tells us nothing about the current document.
+        return nil
     }
 
     private func applyPageState(_ state: MinimalXPageState) {
@@ -1105,6 +1107,13 @@ public final class MinimalXWebEngine: NSObject {
         }
         let isEligibleNow = XURLPolicy.isMinimalModeEligible(url: stateURL)
             && XURLPolicy.isMinimalModeEligible(url: currentURL)
+
+        // X can finish building a page without another WebKit navigation callback.
+        if stallRetriedURL != nil, stateURL == currentURL, !revealGate.isStale(state),
+           !isSplashCandidate(state) {
+            stallRetriedURL = nil
+            if bannerState == Self.stallBanner { updateBanner(.none) }
+        }
 
         if isAuthOrRoot(stateURL)
             || isAuthOrRoot(currentURL)
@@ -1165,28 +1174,26 @@ public final class MinimalXWebEngine: NSObject {
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
         let timeout = options.stallTimeoutSeconds
-        guard timeout > 0, XURLPolicy.isMinimalModeEligible(url: currentURL) else { return }
+        guard timeout > 0, let url = currentURL, XURLPolicy.isMinimalModeEligible(url: url) else { return }
         stallWatchdogTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
-            await self.checkForStalledLoad()
+            await self.checkForStalledLoad(at: url)
         }
     }
 
-    private func checkForStalledLoad() async {
-        guard let url = currentURL, XURLPolicy.isMinimalModeEligible(url: url) else { return }
-        guard let state = await evaluateMinimalBridge(trigger: "stall-check") else { return }
-        let stalled = !state.hasPrimaryColumn
-            && !state.hasLoggedInMarker
-            && !state.hasSignedOutMarker
-            && !state.authOrChallengeDetected
+    private func isSplashCandidate(_ state: MinimalXPageState) -> Bool {
+        !state.hasPrimaryColumn && !state.hasLoggedInMarker && !state.hasSignedOutMarker
+            && !state.authOrChallengeDetected && !state.hasOpenDialog && state.tweetCount == 0
+    }
+
+    private func checkForStalledLoad(at url: URL) async {
+        guard currentURL == url, !webView.isLoading,
+              let state = await evaluateMinimalBridge(trigger: "stall-check"),
+              !Task.isCancelled, currentURL == url, !webView.isLoading,
+              URL(string: state.url) == url, !revealGate.isStale(state),
+              isSplashCandidate(state) else { return }
         let key = url.absoluteString
-        guard stalled else {
-            if stallRetriedURL == key {
-                stallRetriedURL = nil
-            }
-            return
-        }
         if stallRetriedURL != key {
             stallRetriedURL = key
             Self.logger.notice("X stalled on splash at \(url.path, privacy: .private); reloading from origin")
@@ -1195,7 +1202,7 @@ public final class MinimalXWebEngine: NSObject {
         } else {
             Self.logger.notice("X stalled again at \(url.path, privacy: .private); showing reload banner")
             revealGate.revealImmediately(reason: "stalled")
-            updateBanner(.navigationError("X did not finish loading this page."))
+            updateBanner(Self.stallBanner)
         }
     }
 

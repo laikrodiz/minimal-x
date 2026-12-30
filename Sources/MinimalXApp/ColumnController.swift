@@ -512,11 +512,21 @@ final class ColumnController: NSObject {
         host?.columnRequestsClose(self)
     }
 
+    private func accountLinks(_ page: MinimalXWebEngine) -> XAccountNavigation {
+        // Compact Grok has no account button. Use this column’s signed-in Home page
+        // only when the shared tab has never reported an identity of its own.
+        if activeTab != .home, !page.hasAccountReport, page.sessionStatus == .signedIn,
+           let home = tabEngines[.home], home.sessionStatus == .signedIn, !awaitingImportedPage {
+            return home.accountNavigation
+        }
+        return page.accountNavigation
+    }
+
     @objc private func showAccountMenu(_ sender: Any?) {
         guard let engine else { return }
         noteActive()
         let menu = AccountMenu.make(
-            for: engine.accountNavigation, target: self,
+            for: accountLinks(engine), target: self,
             action: #selector(openAccountItem(_:)), logOutAction: #selector(requestLogOut(_:))
         )
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: accountButton.bounds.height + 4), in: accountButton)

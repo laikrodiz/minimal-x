@@ -186,12 +186,12 @@
   }
 
   function hasAccountMarker() {
-    // Check DOM presence rather than visibility because minimal CSS hides header[role="banner"].
-    return (
-      document.querySelector(
-        '[data-testid="SideNav_AccountSwitcher_Button"], [data-testid="AppTabBar_Profile_Link"]'
-      ) !== null
-    );
+    // The compact layout replaces the account sidebar with a bottom navigation bar.
+    // Public profiles also have articles. Only the signed-in navigation identifies a session.
+    return document.querySelector(
+      '[data-testid="SideNav_AccountSwitcher_Button"], [data-testid="AppTabBar_Profile_Link"], ' +
+      '[data-app-frame] nav[data-bottom-bar]:has(a[href="/home"]):has(a[href="/notifications"])'
+    ) !== null;
   }
 
   // Login/signup controls mean "signed out" only when no account UI is present: logged-in pages can
@@ -361,7 +361,11 @@
   // branches (and their ancestors) intact without exposing adjacent navigation.
   const protectedUI = `:is(${DIALOG_SELECTOR}, form, iframe, input, a[href*="/i/flow/login"],
     [data-testid="loginButton"], [data-testid="signupButton"], [data-testid="login"])`;
+  // Compact Home puts the account, logo and subscription link in one row.
+  // Leave the header itself in place so X measures and pins its own timeline tabs.
+  const compactHomeRow = '[data-app-frame] main header[data-page-header][data-top-chrome] > div:has(> a[href="/home"]):has(button img):not(:has([role="tablist"]))';
   const railCSS = `
+    html[data-xmin="on"][data-xmin-home] ${compactHomeRow}:not(:has(${protectedUI})) { display: none !important }
     ${rail}:not(:has(${protectedUI})) { display: none !important }
     ${rail}:has(${protectedUI}) { display: contents !important }
     ${rail} :not(${protectedUI}, ${protectedUI} *, :has(${protectedUI})) {
@@ -371,6 +375,7 @@
 
   function syncRail(root, route) {
     if (!root) return;
+    root.toggleAttribute("data-xmin-home", route === "home" && state.minimalEnabled);
     if (state.minimalEnabled && route !== "disallowed" && route !== "auth" && route !== "root") {
       ensureAdoptedStyleSheet();
       if (root.dataset.xminRail !== "hidden") root.dataset.xminRail = "hidden";
@@ -434,7 +439,7 @@
     if (grokIconReported || classifyLocation() === "disallowed") return;
     const path = window.location.pathname.toLowerCase();
     if (path === "/i/grok" || path.startsWith("/i/grok/")) return;
-    const link = document.querySelector('header[role="banner"] a[href="/i/grok"]');
+    const link = document.querySelector('header[role="banner"] a[href="/i/grok"], nav[data-bottom-bar] a[href="/i/grok"]');
     if (!link) return;
     const current = link.getAttribute("aria-current");
     if ((current && current !== "false") || link.getAttribute("aria-selected") === "true") return;
@@ -481,22 +486,29 @@
   function reportAccount() {
     const route = classifyLocation();
     const banner = route !== "auth" && route !== "disallowed" && route !== "root"
-      ? document.querySelector('header[role="banner"]') : null;
+      ? document.querySelector('header[role="banner"]') ||
+        (route === "home" ? document.querySelector(compactHomeRow) :
+          document.querySelector('[data-app-frame] [data-top-chrome]:has(button[aria-label="Account menu"])')) : null;
     if (banner !== observedBanner) {
       accountObserver.disconnect();
       observedBanner = banner;
       if (banner) accountObserver.observe(banner, {
-        childList: true, subtree: true, attributes: true, attributeFilter: ["href", "src", "style", "data-testid"]
+        childList: true, subtree: true, attributes: true, attributeFilter: ["href", "src", "alt", "style", "data-testid"]
       });
     }
-    const account = banner?.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
+    const compact = banner && !banner.matches('header[role="banner"]');
+    const account = compact ? banner.querySelector(route === "home" ?
+      'button:has(img[alt^="@"])' : 'button[aria-label="Account menu"]') :
+      banner?.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
     const profile = banner?.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
     // An empty document while loading is different from a mounted account disappearing.
     if (!account && !profile && !lastAccountReport) return;
     const paths = [];
     let handle = "";
     if (account || profile) {
-      for (const link of banner.querySelectorAll("a[href]")) {
+      const links = compact ? document.querySelectorAll('[data-app-frame] nav[data-bottom-bar] a[href]') :
+        banner.querySelectorAll("a[href]");
+      for (const link of links) {
         const url = sameSiteURL(link.getAttribute("href"));
         if (!url || url.origin !== location.origin) continue;
         if (link === profile) handle = url.pathname.slice(1);
@@ -504,7 +516,8 @@
       }
     }
     const owner = account?.querySelector('[data-testid^="UserAvatar-Container-"]');
-    const ownerName = owner?.dataset.testid.slice("UserAvatar-Container-".length) || "";
+    const ownerName = compact ? account?.querySelector('img[alt^="@"]')?.alt.slice(1) || "" :
+      owner?.dataset.testid.slice("UserAvatar-Container-".length) || "";
     if (!handle) handle = ownerName;
     let avatar = accountPhoto(owner || account) || accountPhoto(profile);
     // X updates the profile link, avatar owner and image in separate mutations.
@@ -516,7 +529,7 @@
     if ((ownerName && name !== ownerName.toLowerCase()) ||
         (mountedAccount && name !== mountedAccount.name && avatar === mountedAccount.avatar)) {
       avatar = "";
-    } else if (profile && avatar && mountedAccount?.name === name) {
+    } else if ((profile || compact) && avatar && mountedAccount?.name === name) {
       // The next photo alone cannot identify a new account. Wait for its link.
       avatar = mountedAccount.avatar;
     } else if (avatar && name) {
@@ -537,7 +550,8 @@
     scheduleOpenPanelButtons();
 
     const root = document.documentElement;
-    const primaryColumn = document.querySelector('[data-testid="primaryColumn"]');
+    const primaryColumn = document.querySelector('[data-testid="primaryColumn"]') ||
+      document.querySelector('[data-app-frame] main');
     const hasPrimary = primaryColumn !== null;
     const activeDialogs = getActiveDialogs();
     const signedOut = hasSignedOutMarker();
@@ -548,11 +562,15 @@
     const isDetailed = DETAILED_TRIGGERS.has(trigger);
     const now = performance.now();
 
+    const postSelector = 'article[data-testid="tweet"], [data-app-frame] main [role="article"] article';
     const tweetCount = isDetailed
-      ? document.querySelectorAll('article[data-testid="tweet"]').length
-      : primaryColumn && primaryColumn.querySelector('article[data-testid="tweet"]')
-        ? 1
-        : 0;
+      ? document.querySelectorAll(postSelector).length
+      : primaryColumn?.querySelector(postSelector) ? 1 : 0;
+
+    // A public thread or profile can show real posts without account controls.
+    // Let it render without treating those posts as proof of a signed-in session.
+    const publicPosts = (routeKind === "thread" || routeKind === "browse") &&
+      tweetCount > 0 && primaryColumn?.matches("[data-app-frame] main");
 
     let reason = "active";
     let shouldActivate = true;
@@ -579,14 +597,13 @@
       shouldActivate = false;
       reason = "disallowedRoute";
       state.readyReported = true;
-    } else if (!hasPrimary || !loggedIn) {
+    } else if (!hasPrimary || (!loggedIn && !publicPosts)) {
       // X is still starting or changing pages. Keep the user's hiding in place until there is a real
       // reason to drop it (Minimal turned off, sign-in or challenge, signed out, or a non-minimal page),
       // so hidden panels never show while a slow page loads. The app keeps the page covered meanwhile.
       shouldActivate = true;
       reason = "pending";
     } else {
-      // Confirmed active minimal route with primaryColumn and logged-in marker.
       if (routeKind !== "home" || tweetCount > 0) {
         state.readyReported = true;
       }
@@ -975,12 +992,13 @@
   }
 
   // Remembers the post under the last right-click, for the native Share Post / Copy Post Link items.
-  // A post's own link wraps its timestamp; a quoted post's link sits inside the quote (later).
+  // Compact posts put the timestamp directly on a tooltip link, without a time element.
+  const compactTimestamp = 'a[data-base-ui-tooltip-trigger][href*="/status/"]';
   function postURLOfArticle(article) {
     if (!article) return null;
-    for (const time of article.querySelectorAll("a[href] time")) {
-      const anchor = time.closest("a[href]");
-      const url = anchor && sameSiteURL(anchor.getAttribute("href"));
+    for (const anchor of article.querySelectorAll(`a[href]:has(time), ${compactTimestamp}`)) {
+      if (anchor.closest("article") !== article) continue;
+      const url = sameSiteURL(anchor.getAttribute("href"));
       const match = url && url.pathname.match(POST_PATH_REGEX);
       if (match) return `https://x.com/${match[1]}/status/${match[2]}`;
     }
@@ -1049,8 +1067,9 @@
   // A post's Reply button asks the app first. With room for another column, the app opens the post
   // there and its reply box gets the focus (`focusReply`); otherwise (5 columns, no app) it answers
   // "here" and the click is replayed, so X opens its own reply box in place, as always. The page's
-  // own post (its status page) keeps X's behaviour: its reply box is already on screen.
-  const REPLY_TRIGGER = 'article[data-testid="tweet"] [data-testid="reply"]';
+  // own post (its status page) keeps X's reply behavior.
+  const compactReply = '[data-engagement-action="reply"] button';
+  const REPLY_TRIGGER = `article[data-testid="tweet"] [data-testid="reply"], [data-app-frame] main article ${compactReply}`;
   const REPLY_ANSWER_MS = 1500; // no answer from the app → reply here
   const REPLY_FOCUS_WAIT_MS = 45000; // a slow connection may take long to draw the reply box
   const replyPanel = { seq: 0, pending: new Map(), replaying: null, waiter: null };
@@ -1120,7 +1139,20 @@
         if (String(statusID) !== statusIDOfPath(location.pathname)) return;
         const editor = [...document.querySelectorAll('[data-testid="tweetTextarea_0"]')]
           .find((element) => !element.closest('[role="dialog"]'));
-        if (!editor) return;
+        if (!editor) {
+          // Compact threads open their editor from the post's Reply button.
+          // Wait for the requested post itself, never a reply or a quoted post.
+          if (document.querySelector('[role="dialog"]')) return;
+          for (const button of document.querySelectorAll(`[data-app-frame] main article ${compactReply}`)) {
+            const post = postURLOfArticle(button.closest("article"));
+            if (post && statusIDOfPath(new URL(post).pathname) === String(statusID) && !button.disabled) {
+              finish("opened");
+              button.click();
+              break;
+            }
+          }
+          return;
+        }
         editor.focus();
         if (document.activeElement === editor || editor.contains(document.activeElement)) finish("focused");
       };
@@ -1185,14 +1217,26 @@
       !element.querySelector('a[href], [data-testid="User-Name"]');
   }
 
+  const compactMenuButton = '[data-app-frame] main article button[data-slot="xds-menu-trigger"][aria-haspopup="menu"]';
+  const compactMore = `${compactMenuButton}:not([data-engagement-action]):not([data-base-ui-tooltip-trigger])`;
+
   function addOpenPanelButtons() {
     if (classifyLocation() === "disallowed") return;
-    for (const caret of document.querySelectorAll('article[data-testid="tweet"] [data-testid="caret"]')) {
+    for (const caret of document.querySelectorAll(`article[data-testid="tweet"] [data-testid="caret"], ${compactMore}`)) {
       const article = caret.closest("article");
       if (!article) continue;
-      const spot = openPanelSpot(caret, article);
+      let spot;
+      if (caret.matches(compactMore)) {
+        const row = caret.parentElement;
+        if (caret.closest('[role="group"]') || article.querySelector(compactMore) !== caret ||
+            !postURLOfArticle(article)) continue;
+        spot = {row, before: row.firstElementChild};
+      } else {
+        spot = openPanelSpot(caret, article);
+      }
       if (!spot) continue;
-      const existing = article.querySelector(`[${OPEN_PANEL_ATTR}]`);
+      const existing = [...article.querySelectorAll(`[${OPEN_PANEL_ATTR}]`)]
+        .find(slot => slot.closest("article") === article);
       if (!existing) {
         spot.row.insertBefore(makeOpenPanelButton(caret), spot.before);
       } else if (spot.before !== existing) {
@@ -1269,11 +1313,12 @@
   // appears (in the MutationObserver microtask, before paint), its items go to the app as a native
   // menu, and the pick is clicked on X's real item. X's menu shows again whenever anything goes wrong
   // (unreadable items, no answer from the app, a menu that does not close): never open but hidden.
-  // Share has no test id: it is the action bar's menu button without one ("Share post").
-  const NATIVE_SHARE_TRIGGER = 'article [role="group"] button[aria-haspopup="menu"]:not([data-testid])';
+  // In the compact action bar both Repost and Share lack test ids.
+  const NATIVE_SHARE_TRIGGER = 'article [role="group"] button[aria-haspopup="menu"]:not([data-testid]):not([data-slot]), ' +
+    'article button[data-engagement-action="share"][aria-haspopup="menu"]';
   const NATIVE_MENU_TRIGGERS =
     'article [data-testid="caret"], article [data-testid="retweet"], article [data-testid="unretweet"], ' +
-    NATIVE_SHARE_TRIGGER;
+    `${compactMore}, article [data-engagement-action="retweet"] button[aria-haspopup="menu"], ${NATIVE_SHARE_TRIGGER}`;
   const NATIVE_MENU_APPEAR_MS = 800; // trigger click → X's menu appears
   const NATIVE_MENU_ANSWER_MS = 1000; // menu sent → the app says it is showing it
   const NATIVE_MENU_CLOSE_MS = 600; // pick or dismiss → X's menu is gone
@@ -1306,7 +1351,11 @@
       for (const node of mutation.addedNodes) {
         if (node.nodeType !== 1) continue;
         const menu = node.matches('[role="menu"]') ? node : node.querySelector('[role="menu"]');
-        if (menu && menu.closest("#layers")) {
+        if (!menu) continue;
+        const matchesTrigger = menu.dataset.slot === "xds-menu-content"
+          ? pending.trigger.id && menu.getAttribute("aria-labelledby") === pending.trigger.id
+          : menu.closest("#layers");
+        if (matchesTrigger) {
           disarmNativeMenu();
           takeNativeMenu(menu, pending.trigger);
           return;
