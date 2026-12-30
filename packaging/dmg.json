@@ -1,0 +1,17 @@
+{
+  "title": "Minimal X",
+  "format": "UDZO",
+  "filesystem": "HFS+",
+  "icon": "dist/Minimal X.app/Contents/Resources/AppIcon.icns",
+  "background": "packaging/install.png",
+  "icon-size": 96,
+  "window": {
+    "position": { "x": 180, "y": 120 },
+    "size": { "width": 660, "height": 440 }
+  },
+  "contents": [
+    { "x": 163, "y": 168, "type": "file", "path": "dist/Minimal X.app" },
+    { "x": 497, "y": 168, "type": "link", "path": "/Applications" },
+    { "x": 98, "y": 342, "type": "file", "path": "packaging/Read Me.txt", "hide_extension": true }
+  ]
+}

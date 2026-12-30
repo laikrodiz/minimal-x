@@ -137,6 +137,29 @@ swift test
 - Open in New Panel post button (TASK-061): `swift test` (91 tests in 10 suites). The WebKit test copies x.com's header nesting (name line, column wrapper, icon row) and covers a post with Grok, Grok added after ⋯ (in front of the button), a post without Grok, a re-rendered header, no further moves once placed, and a click that opens the post as a new panel without reaching the post; it fails on the first version, which put the button on its own line. A read-only, off-screen live check of the signed-in Home feed found one button per post at x 411 next to Grok (438) and ⋯ (465), and just left of ⋯ on an ad; nothing was clicked.
 - Shared tab preloads (TASK-059): Grok, Alerts and Search preload hidden one at a time after the first feed; `swift test` (90 tests in 10 suites). The queue was checked by reading the code; on the running app, `/usr/bin/log show --predicate 'subsystem == "local.minimalx.app"' --last 5m | grep 'Preloading the shared'` shows each step.
 
+## Direct sharing on Apple silicon
+
+The release maintainer can package a verified Apple silicon build as a read-only disk image for manual sharing. This step does not publish a release or install the app. It requires the build tools above, Python 3.12, and `uv` on the packaging Mac. Recipients need macOS 14 or later.
+
+1. From the repository root, use the verified `dist/Minimal X.app` for the intended version. Quit any running copy before a launch test. Check the version and architecture. Use a new output name for a new build.
+2. Build the image with the Finder layout and Read Me in [packaging](../packaging/). Keep the app extension setting unchanged. Adding Finder metadata to the app can invalidate its signature.
+
+   ```sh
+   APP="dist/Minimal X.app"
+   VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
+   DMG="Minimal-X-$VERSION-macOS-arm64.dmg"
+   codesign --verify --strict "$APP"
+   lipo -archs "$APP/Contents/MacOS/MinimalX"
+   uvx --python 3.12 --from dmgbuild==1.6.7 dmgbuild -s packaging/dmg.json "Minimal X" "dist/$DMG"
+   hdiutil verify "dist/$DMG"
+   (cd dist && shasum -a 256 "$DMG" > "$DMG.sha256" && shasum -a 256 -c "$DMG.sha256")
+   ```
+
+3. Open the image. If Finder does not open a window, select **Minimal X** under **Locations**. Check the Applications link and Read Me. Copy the app to a fresh temporary folder, eject the disk image, and check the copy with `codesign --verify --strict`. Launch the copy and confirm that WebKit starts.
+4. If the image or signature fails verification, discard the failed candidate and rebuild from the verified app. Never distribute a failed copy.
+
+Verified with 1.7.0 (build 13) on macOS 27.2.1 using dmgbuild 1.6.7. The copied app matched the release and launched. The signature is ad hoc. Gatekeeper rejected it in a standalone assessment. Apple has not notarized the app. See [Apple’s first-launch instructions](https://support.apple.com/en-us/102445).
+
 ## Promo Site
 
 `site/public/index.html` is the one-page promo site: one self-contained file (inline CSS, SVG and a small script; no external requests, no build). Open it in a browser to preview.

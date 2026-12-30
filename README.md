@@ -78,19 +78,18 @@ Read your **For You** and **Following** feeds in a native macOS window. Minimal 
 
 **Requirements:** macOS 14 (Sonoma) or newer. Prebuilt releases require an Apple Silicon Mac. Building from source requires Xcode or Xcode Command Line Tools (`xcode-select --install`).
 
+### Install from a shared disk image
+
+If you received a `.dmg` from a trusted source, open it and drag **Minimal X** into **Applications**. If the window stays closed, select **Minimal X** under **Locations** in Finder. Eject the image and open the copy in Applications. The included **Read Me** explains the first-launch warning.
+
 ### Download a Release
 
 1. Download `Minimal-X-<version>-macOS-arm64.zip` from [GitHub Releases](https://github.com/laikrodiz/minimal-x/releases).
 2. Unzip it and move `Minimal X.app` to `/Applications` (or `~/Applications`).
 
-Release builds are ad-hoc signed and **not** notarized by Apple. Allow the app in macOS Gatekeeper in one of two ways:
+### First launch
 
-- Open `Minimal X.app` once, then open **System Settings ▸ Privacy & Security** and click **Open Anyway**.
-- Or remove the quarantine flag in Terminal:
-
-```sh
-xattr -dr com.apple.quarantine "/Applications/Minimal X.app"
-```
+Both packages use an ad-hoc signature and lack Apple notarization. If macOS cannot verify the developer, close the prompt. Only if you trust the copy, go to **System Settings ▸ Privacy & Security**, find **Minimal X**, and choose **Open Anyway**. If macOS reports damage or malware, delete the copy. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445) explains these warnings.
 
 ### Build from Source
 
